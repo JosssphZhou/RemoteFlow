@@ -1,13 +1,23 @@
 # Siri Remote Mic — CoreAudio HAL virtual device (option B)
 
-A virtual audio **input** device named "Siri Remote Mic" (manufacturer *Holodata.au*) intended for
-explicit selection by apps. When a consumer opens it, the router feeds it decoded Siri Remote voice;
-when remote voice is stale, it crossfades to the built-in-microphone ring fed by the shipping app.
-Without either producer it returns silence. It does not replace or reconfigure the built-in device.
+Select **Siri Remote Mic** in the app that needs sound. Hold Siri and speak into the remote.
+When the stream stops, RemoteFlow returns silence. The driver reads only the remote ring
+and leaves your Mac’s built-in microphone and default input settings alone.
 
-This is the "own device" path (B), not reusing BlackHole at runtime. **BlackHole is used only as the
-implementation base** — it is a proven, GPL-3.0 AudioServerPlugIn that loads on macOS 26, so we build
-on it rather than hand-writing ~2000 lines of fiddly CoreAudio boilerplate from scratch.
+The capture service creates `/RFRemoteMicAudio` before listening for audio demand. It uses
+mode `0640` with owner `root` and group `_coreaudiod`. The HAL checks the shared memory
+descriptor and maps it read-only. Unprivileged clients use CoreAudio and normal microphone
+permissions.
+
+## Test the installed device
+
+Build with `./build.sh` for offline tests. After installing the add-on, run
+`./live_device_test.sh 15` as the logged-in user. Grant microphone permission if prompted.
+While the probe is open, hold the remote’s Siri button, speak for several seconds, then
+release. The test opens only `SiriRemoteMic_UID` and reports 48 kHz mono sample count,
+RMS, peak and the count above 0.001. It saves no audio or Bluetooth logs. A pass confirms
+sustained signal, not speech recognition. Exit 2 indicates missing or weak signal.
+To check idle silence, repeat without pressing Siri and look for zero RMS and peak.
 
 ## Attribution / license
 
@@ -17,18 +27,11 @@ is isolated in `SiriRemoteMic.config.h`, injected with `clang -include`, so the 
 re-syncable. This whole repo is GPL-3.0, so incorporating GPL-3.0 code is clean; add the BlackHole
 copyright to `NOTICE` when this integrates. Do not commit BlackHole's icon or branding.
 
-## Build / install / remove
+## Build, install and remove
 
-```sh
-./build.sh       # local bundle + process-local contract test; safe, no coreaudiod contact
-./install.sh     # FAIL-CLOSED; system use requires explicit acknowledgements and separate approval
-./uninstall.sh   # remove it + restart coreaudiod
-```
+Use the [RemoteFlow Mic setup app](../setup/README.md) to install or remove the driver, router and capture service together. The developer script here only builds and tests a local driver.
 
-The plug-in needs no external runtime dependency — pure Apple CoreAudio. (The *capture* side of the
-pipeline still needs libopus + PacketLogger; that is separate from this device.)
-
-## Status
+## Historical validation of the upstream driver
 
 - **VALIDATED ON THE REAL HOST (2026-07-23, post-fix).** The fixed bundle was installed under an
   auto-rollback watchdog (rm + `killall coreaudiod` on any sustained `coreaudiod` ≥85%). Both prior

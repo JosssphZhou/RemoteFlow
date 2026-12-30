@@ -16,9 +16,5 @@
     <true/>
     <key>ProcessType</key>
     <string>Adaptive</string>
-    <key>StandardOutPath</key>
-    <string>/var/log/srm_captured.log</string>
-    <key>StandardErrorPath</key>
-    <string>/var/log/srm_captured.log</string>
 </dict>
 </plist>

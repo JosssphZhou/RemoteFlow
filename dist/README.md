@@ -12,6 +12,10 @@ spctl --assess --type execute --verbose=2 RemoteFlow.app
 
 Gatekeeper should report `source=Notarized Developer ID`. Test pointer movement with a paired Siri Remote after signing. Older HyperVibe builds reported a crash in the MultitouchSupport callback under the hardened runtime.
 
+## Optional microphone
+
+Build the [RemoteFlow Mic add-on](../mic/setup/README.md) separately. Keep Apple PacketLogger and personal configuration files out of public downloads. Test the signed add-on with physical hardware before publishing it.
+
 ## Legacy HyperVibe packaging
 
 The instructions below describe the upstream HyperVibe packages. Use the [RemoteFlow download](../README.md) for the current release.

@@ -450,9 +450,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         
-        // Codex Remote V1 intentionally does not start the remote/virtual microphone path.
-        // Dictation is driven only by a synthetic Fn hold and uses the Mac's normal input device.
-
         // Start media key interceptor
         mediaKeyInterceptor = MediaKeyInterceptor()
         mediaKeyInterceptor?.onMediaKey = { [weak self] keyType in

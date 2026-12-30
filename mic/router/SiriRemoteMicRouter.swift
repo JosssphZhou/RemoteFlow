@@ -6,6 +6,7 @@
 //
 import Darwin
 import Foundation
+import IOKit
 
 private struct RouterOptions {
     var inputPath: String?
@@ -16,6 +17,7 @@ private struct RouterOptions {
     var replayRealtime = false
     var expectedFrames: Int?
     var quiet = false
+    var liveRemote = false
     var monitor = false
     var monitorBufferMs = 100
 
@@ -56,6 +58,9 @@ private struct RouterOptions {
                     throw RouterError.usage("--expect-frames needs a non-negative integer")
                 }
                 options.expectedFrames = count
+            case "--live-remote":
+                options.liveRemote = true
+                options.quiet = true
             case "--quiet":
                 options.quiet = true
             case "-h", "--help":
@@ -67,6 +72,9 @@ private struct RouterOptions {
         }
         if options.inputPath != nil && options.pklgPath != nil {
             throw RouterError.usage("--input and --pklg are mutually exclusive")
+        }
+        if options.liveRemote && arguments.contains(where: { $0 != "--live-remote" && $0 != "--quiet" }) {
+            throw RouterError.usage("--live-remote accepts stdin and writes only to the microphone ring")
         }
         return options
     }
@@ -85,6 +93,35 @@ private enum RouterError: Error, CustomStringConvertible {
     }
 }
 
+private func connectedRemoteParser() throws -> VoiceFrameParser {
+    #if SRM_OFFLINE_TEST
+    return VoiceFrameParser(remoteProduct: "TESTREMOTE01", remoteAddress: 0x0212345678AB)
+    #else
+    var iterator: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &iterator) == KERN_SUCCESS
+    else { throw RouterError.runtime("cannot enumerate connected HID devices") }
+    defer { IOObjectRelease(iterator) }
+
+    var remotes: [UInt64: String] = [:]
+    while case let service = IOIteratorNext(iterator), service != 0 {
+        defer { IOObjectRelease(service) }
+        func property(_ key: String) -> AnyObject? {
+            IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        guard property("ProductID") as? Int == 789,
+              let vendor = property("VendorID") as? Int, vendor == 0x004C || vendor == 0x05AC,
+              let product = property("Product") as? String, !product.isEmpty,
+              let raw = property("DeviceAddress") as? String,
+              let address = VoiceFrameParser.address(raw) else { continue }
+        remotes[address] = product
+    }
+    guard remotes.count == 1, let (address, product) = remotes.first else {
+        throw RouterError.runtime("connect exactly one third-generation Siri Remote")
+    }
+    return VoiceFrameParser(remoteProduct: product, remoteAddress: address)
+    #endif
+}
+
 private struct RouterStats {
     var inputLines = 0
     var voiceFrames = 0
@@ -98,10 +135,55 @@ private struct RouterStats {
     var peak: Int16 = 0
 }
 
+private final class LiveMetrics {
+    private var token: Int32 = -1
+    private var formatToken: Int32 = -1
+    private var lastUpdate: UInt64 = 0
+    private var previous: UInt64 = 0
+
+    init() {
+        var name = "io.github.josssphzhou.RemoteFlow.Mic.metrics"
+        #if SRM_OFFLINE_TEST
+        name += ".test" + (ProcessInfo.processInfo.environment["SRM_IPC_SUFFIX"] ?? "")
+        #endif
+        if notify_register_check(name + ".format", &formatToken) == NOTIFY_STATUS_OK {
+            notify_set_state(formatToken, 0)
+        }
+        if notify_register_check(name, &token) == NOTIFY_STATUS_OK {
+            notify_set_state(token, 0)
+        }
+    }
+
+    deinit {
+        if token >= 0 { notify_cancel(token) }
+        if formatToken >= 0 { notify_cancel(formatToken) }
+    }
+
+    func update(_ stats: RouterStats, parser: VoiceFrameParser, final: Bool = false) {
+        let now = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        guard token >= 0, final || now - lastUpdate >= 250_000_000 else { return }
+        lastUpdate = now
+        func field(_ value: Int) -> UInt64 { UInt64(UInt16(clamping: value)) }
+        let packed = (field(stats.inputLines) << 48) | (field(parser.matchedRows) << 32)
+                   | (field(stats.voiceFrames) << 16) | field(stats.decodedFrames)
+        if packed != previous {
+            if formatToken >= 0 {
+                let counts = field(parser.notifications) << 48 | field(parser.largeNotifications) << 32
+                           | field(parser.reassembled) << 16 | field(parser.candidates)
+                notify_set_state(formatToken, counts)
+            }
+            notify_set_state(token, packed)
+            previous = packed
+        }
+    }
+}
+
 private final class Router {
+    private let metrics: LiveMetrics?
     private let options: RouterOptions
     private let decoder: OpusVoiceDecoder
     private let monitor: MonitorPlayer?
+    private var parser: VoiceFrameParser
     private var previousSequence: UInt16?
     private var prebufferedSamples = 0
     private var producerPublished = false
@@ -113,6 +195,8 @@ private final class Router {
 
     init(options: RouterOptions) throws {
         self.options = options
+        self.metrics = options.liveRemote ? LiveMetrics() : nil
+        self.parser = options.liveRemote ? try connectedRemoteParser() : VoiceFrameParser()
         guard let decoder = OpusVoiceDecoder(sampleRate: 48000) else {
             throw RouterError.runtime("could not create the 48 kHz mono Opus decoder")
         }
@@ -137,7 +221,7 @@ private final class Router {
             guard srm_ring_writer_open() == 0 else {
                 throw RouterError.runtime(String(cString: srm_ring_writer_last_error()))
             }
-            srm_ring_writer_install_signal_cleanup()
+            if !options.liveRemote { srm_ring_writer_install_signal_cleanup() }
         }
     }
 
@@ -145,9 +229,45 @@ private final class Router {
         if options.writeRing { srm_ring_writer_close() }
     }
 
+    func runText(fd: Int32) throws {
+        let capacity = 32 * 1024
+        var block = [UInt8](repeating: 0, count: capacity)
+        var line = [UInt8]()
+        var oversized = false
+        var source = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        defer { metrics?.update(stats, parser: parser, final: true) }
+        while gInterrupted == 0 {
+            if let metrics {
+                metrics.update(stats, parser: parser)
+                let ready = poll(&source, 1, 250)
+                if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+                guard ready > 0 else { throw RouterError.runtime("cannot poll PacketLogger stream") }
+            }
+            let count = block.withUnsafeMutableBytes { read(fd, $0.baseAddress, capacity) }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw RouterError.runtime("cannot read PacketLogger stream")
+            }
+            for byte in block.prefix(count) {
+                if byte == 10 {
+                    if !oversized { try consume(String(decoding: line, as: UTF8.self)) }
+                    else { stats.inputLines += 1 }
+                    line.removeAll(keepingCapacity: true)
+                    oversized = false
+                } else if line.count < 2048 {
+                    line.append(byte)
+                } else {
+                    oversized = true
+                }
+            }
+        }
+        if gInterrupted == 0 && !oversized && !line.isEmpty { try consume(String(decoding: line, as: UTF8.self)) }
+    }
+
     func consume(_ line: String) throws {
         stats.inputLines += 1
-        guard let frame = VoiceFrameParser.parse(line) else { return }
+        guard let frame = parser.parse(line) else { return }
         try consume(frame)
     }
 
@@ -213,11 +333,7 @@ private final class Router {
         }
     }
 
-    /// Tail PacketLogger's growing binary `.pklg` (`packetlogger convert -o FILE.pklg`). A file
-    /// never exerts backpressure on PacketLogger, so this is lossless regardless of read speed;
-    /// we reassemble the ACL fragments ourselves. Reads from offset 0 of what must be a FRESH
-    /// capture, so the byte stream is always record-aligned. Loops until EOF (with --exit-on-eof,
-    /// for offline replay) or until the process is signalled (live).
+    /// Legacy binary replay starts at a record boundary and follows the file unless --exit-on-eof is set.
     func runPklg(path: String) throws {
         let fd = open(path, O_RDONLY)
         guard fd >= 0 else {
@@ -267,30 +383,24 @@ private final class Router {
 private func printUsage() {
     print("""
     Usage:
+      srm_router --live-remote [--quiet]
       srm_router [--input TRACE.txt | --pklg FILE.pklg] [--monitor] [--monitor-buffer-ms N]
                  [--wav OUTPUT.wav] [--no-ring] [--exit-on-eof]
                  [--replay-realtime] [--expect-frames N] [--quiet]
 
     Sources (pick one; default is stdin):
-      --pklg FILE.pklg   Tail PacketLogger's LOSSLESS binary capture live and reassemble the
-                         ACL fragments ourselves. This is the clean live path — a file never
-                         backs up PacketLogger, so no frames are dropped. Read from a FRESH file.
+      --live-remote      Read the connected Siri Remote's voice from stdin, with no recording.
+      --pklg FILE.pklg   Replay a binary trace and reassemble its ACL fragments.
       --input TRACE.txt  Decode a saved `-f nhdr` text trace (offline).
-      (stdin)            Read `packetlogger convert -s -f nhdr` text lines from a pipe.
+      (stdin)            Read `packetlogger convert -s -f anhdtr` or nhdr from a pipe.
 
       --exit-on-eof      With --pklg, stop at end-of-file instead of tailing (offline replay).
       --monitor          Play decoded audio live to the default output (the ear monitor).
       --monitor-buffer-ms N  Jitter-buffer prime target, 20…1000 (default 100).
-
-    Live ear-monitor (see ./live_monitor.sh for a ready-to-run wrapper):
-      sudo packetlogger convert -o /tmp/srm_live.pklg      # lossless capture (needs root)
-      ./srm_router --pklg /tmp/srm_live.pklg --monitor --no-ring
     """)
 }
 
-// Set by SIGINT/SIGTERM so the --pklg tail loop can stop cleanly and still print stats + WAV.
-// Only installed for the --no-ring monitor path; the ring path keeps its own _exit handlers so
-// a dead producer never looks live to the HAL plug-in.
+// The live router publishes its final counters and clears the ring outside the signal handler.
 private var gInterrupted: sig_atomic_t = 0
 
 @main
@@ -300,30 +410,25 @@ enum SiriRemoteMicRouterMain {
             let options = try RouterOptions.parse(Array(CommandLine.arguments.dropFirst()))
             let router = try Router(options: options)
 
-            if !options.writeRing {
-                signal(SIGINT) { _ in gInterrupted = 1 }
-                signal(SIGTERM) { _ in gInterrupted = 1 }
+            if !options.writeRing || options.liveRemote {
+                signal(SIGINT) { gInterrupted = $0 }
+                siginterrupt(SIGINT, 1)
+                signal(SIGTERM) { gInterrupted = $0 }
+                siginterrupt(SIGTERM, 1)
             }
 
             if let path = options.pklgPath {
                 try router.runPklg(path: path)
             } else if let path = options.inputPath {
-                let contents = try String(contentsOfFile: path, encoding: .utf8)
-                contents.enumerateLines { line, _ in
-                    do {
-                        try router.consume(line)
-                    } catch {
-                        fputs("srm_router: \(error)\n", stderr)
-                        exit(1)
-                    }
-                }
+                let input = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+                defer { try? input.close() }
+                try router.runText(fd: input.fileDescriptor)
             } else {
-                while let line = readLine() {
-                    try router.consume(line)
-                }
+                try router.runText(fd: STDIN_FILENO)
             }
 
             try router.finish()
+            if options.liveRemote && gInterrupted != 0 { exit(128 + gInterrupted) }
             let stats = router.stats
             let rms = stats.decodedSamples == 0
                 ? 0.0

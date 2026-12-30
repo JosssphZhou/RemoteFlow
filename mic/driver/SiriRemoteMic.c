@@ -28,7 +28,7 @@
 #include <notify.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "SiriRemoteMicShared.h"
+#include "SiriRemoteMicIPC.h"
 
 //==================================================================================================
 #pragma mark -
@@ -364,14 +364,8 @@ static Float32*                     gRingBuffer = NULL;
 #endif
 
 // ------------------------------------------------------------------------------------------------
-// Siri Remote Mic: the device's INPUT samples come from external producers over POSIX
-// shared-memory SPSC rings — see SiriRemoteMicShared.h. Two rings, one reader discipline:
-//   REMOTE   SRM_SHM_NAME          the router's decoded Siri Remote voice; its writer runs ONLY
-//                                  while the Siri button is held, then writeIndex freezes.
-//   BUILT-IN SRM_BUILTIN_SHM_NAME  a user-session producer (HyperVibe) mirroring the Mac's
-//                                  built-in mic; may be absent entirely (then: silence fallback).
-// The producers create the regions; we attach read-only and read lock-free from the real-time
-// ReadInput path (atomic loads + memcpy only — no alloc, no syscalls, no blocking there).
+// The remote is the only audio source. When the router stops writing, return silence.
+// ReadInput performs no IPC setup, allocation or blocking on the real-time thread.
 //
 // CRITICAL (the fix for the full-scale/pop regression): ReadInput is POSITION-BASED, never a
 // private sequential cursor. Apple defines the operation as "transfers the input data from the
@@ -385,8 +379,6 @@ static Float32*                     gRingBuffer = NULL;
 // offset) PER RING that stays FIXED while primed; re-reads are idempotent, and the offset
 // slides only at re-prime (after silence) or the rare max-latency clamp.
 #define kSRM_PrimeFrames            4800u    // 100 ms @ 48 kHz — remote jitter budget (~50 fps bursts)
-#define kSRM_BuiltinPrimeFrames     1920u    // 40 ms — steady local capture; 4x its 10 ms chunk
-                                             // cadence so scheduler jitter cannot chop it
 #define kSRM_ReprimeFrames           960u    // 20 ms — cheap re-arm after a transient underrun
 #define kSRM_MaxLatencyFrames      48000u    // 1 s — drop only oldest beyond this (rare, gentle)
 // UNITY. The decoded remote voice already peaks at full scale (measured: peak=32767 in the
@@ -398,7 +390,6 @@ static Float32*                     gRingBuffer = NULL;
 typedef struct {
     SRMSharedMemory*                shm;             // NULL until attached
     const char*                     shmName;
-    Boolean                         quietWhenAbsent; // built-in ring may legitimately not exist
     uint32_t                        primeFrames;     // engage gate; also the parked-backlog cap
     uint32_t                        reprimeFrames;   // cheap re-arm after a transient underrun
     Boolean                         primed;
@@ -412,59 +403,30 @@ typedef struct {
 } SRMRingReader;
 
 static SRMRingReader gSRM_Remote = {
-    .shm = NULL, .shmName = SRM_SHM_NAME, .quietWhenAbsent = false,
+    .shm = NULL, .shmName = SRM_SHM_NAME,
     .primeFrames = kSRM_PrimeFrames, .reprimeFrames = kSRM_ReprimeFrames,
     .primed = false, .gate = kSRM_PrimeFrames,
 };
-static SRMRingReader gSRM_Builtin = {
-    .shm = NULL, .shmName = SRM_BUILTIN_SHM_NAME, .quietWhenAbsent = true,
-    .primeFrames = kSRM_BuiltinPrimeFrames, .reprimeFrames = kSRM_ReprimeFrames,
-    .primed = false, .gate = kSRM_BuiltinPrimeFrames,
-};
 
-// Which ring ReadInput is serving. Switches are committed once per timeline position and then
-// crossfaded (kSRM_SourceFadeFrames, linear) as a pure function of mInputTime, so re-reads of a
-// window during a switch reproduce the identical mix.
-typedef enum {
-    kSRM_SourceSilence = 0,
-    kSRM_SourceRemote  = 1,
-    kSRM_SourceBuiltin = 2,
-} SRMSource;
-#define kSRM_FadeIdleTime          (INT64_MIN / 4)   // "no fade anywhere near the timeline"
-static SRMSource                    gSRM_Source = kSRM_SourceSilence;
-static SRMSource                    gSRM_FadeFrom = kSRM_SourceSilence;
-static int64_t                      gSRM_FadeStartTime = kSRM_FadeIdleTime;
-// Scratch for rendering the outgoing source during a fade. ReadInput runs on the device's single
-// IO thread (same serialization the per-ring reader state already relies on), so a static buffer
-// is race-free and keeps the RT path allocation-free.
-#define kSRM_FadeScratchFrames      8192u
-static Float32                      gSRM_FadeScratch[kSRM_FadeScratchFrames * SRM_CHANNELS];
+#define kSRM_FadeIdleTime (INT64_MIN / 4)
+static Boolean gSRM_Playing = false;
+static int64_t gSRM_FadeStartTime = kSRM_FadeIdleTime;
+static Boolean gSRM_TestNamespace = false;
 
 static void SRM_AttachRing(SRMRingReader* r)
 {
     if (r->shm != NULL) { return; }
 
-    // The plug-in never writes audio state. Opening read-only also lets coreaudiod attach to a
-    // normal user-created 0644 shm object; O_RDWR would fail for coreaudiod's separate account.
     int fd = shm_open(r->shmName, O_RDONLY, 0);
-    if (fd < 0)
+    if (fd < 0) { return; }
+    struct stat info;
+    if (fstat(fd, &info) != 0 || info.st_size < (off_t)sizeof(SRMSharedMemory) ||
+        !srm_ring_identity(&info, gSRM_TestNamespace ? geteuid() : 0,
+                           getegid(), gSRM_TestNamespace ? 0600 : SRM_RING_MODE))
     {
-        // The built-in ring simply not existing (producer app not running) is a supported state,
-        // not an error worth one syslog line per StartIO.
-        if (!(r->quietWhenAbsent && errno == ENOENT))
-        {
-            syslog(LOG_NOTICE, "SiriRemoteMic: shm_open %s failed errno=%d", r->shmName, errno);
-        }
-        return;
-    }
-
-    struct stat info = {0};
-    if (fstat(fd, &info) != 0 || info.st_size < (off_t)sizeof(SRMSharedMemory))
-    {
-        syslog(LOG_NOTICE, "SiriRemoteMic: invalid shm %s size=%lld errno=%d",
-               r->shmName, (long long)info.st_size, errno);
+        syslog(LOG_NOTICE, "SiriRemoteMic: rejected untrusted shared memory");
         close(fd);
-        return;                                       // do not risk SIGBUS on a short mapping
+        return;
     }
 
     void* p = mmap(NULL, sizeof(SRMSharedMemory), PROT_READ, MAP_SHARED, fd, 0);
@@ -489,12 +451,6 @@ static void SRM_AttachRing(SRMRingReader* r)
     syslog(LOG_NOTICE, "SiriRemoteMic: shared-memory audio attached (%s)", r->shmName);
 }
 
-static void SRM_Attach(void)
-{
-    SRM_AttachRing(&gSRM_Remote);
-    SRM_AttachRing(&gSRM_Builtin);
-}
-
 static void SRM_ResetReaderSession(SRMRingReader* r)
 {
     r->primed = false;
@@ -514,9 +470,7 @@ static void SRM_ResetReaderSession(SRMRingReader* r)
 static void SRM_ResetSession(void)
 {
     SRM_ResetReaderSession(&gSRM_Remote);
-    SRM_ResetReaderSession(&gSRM_Builtin);
-    gSRM_Source = kSRM_SourceSilence;
-    gSRM_FadeFrom = kSRM_SourceSilence;
+    gSRM_Playing = false;
     gSRM_FadeStartTime = kSRM_FadeIdleTime;   // the new session's timeline restarts near zero
 }
 
@@ -531,24 +485,18 @@ static void SRM_DetachRing(SRMRingReader* r)
     r->advanceSeen = false;
 }
 
-static void SRM_Detach(void)
-{
-    SRM_DetachRing(&gSRM_Remote);
-    SRM_DetachRing(&gSRM_Builtin);
-}
-
 // ---- real-time helpers (ReadInput path: atomic loads + arithmetic + memcpy only) ---------------
 
 static Boolean SRM_RingValid(const SRMRingReader* r)
 {
     return r->shm != NULL &&
+        atomic_load_explicit(&r->shm->producerActive, memory_order_acquire) != 0 &&
         r->shm->magic == SRM_MAGIC &&
         r->shm->version == SRM_VERSION &&
         r->shm->sampleRate == (uint32_t)gDevice_SampleRate &&
         r->shm->channels == SRM_CHANNELS &&
         r->shm->ringFrames == SRM_RING_FRAMES &&
-        kNumber_Of_Channels == SRM_CHANNELS &&
-        atomic_load_explicit(&r->shm->producerActive, memory_order_acquire) != 0;
+        kNumber_Of_Channels == SRM_CHANNELS;
 }
 
 // One writeIndex observation per cycle: resynchronise on producer restart, and timestamp (in
@@ -640,34 +588,55 @@ static void SRM_RingRender(SRMRingReader* r, uint64_t w, int64_t inNow,
     if (position + toRead > r->consumedTo) { r->consumedTo = position + toRead; }
 }
 
-// Keep a live-but-unselected ring caught up: unprimed, at most primeFrames behind its writer.
-// Selecting it later then primes instantly and starts ~primeFrames behind live, instead of
-// replaying however much backlog accumulated while the other source had the device.
-static void SRM_RingPark(SRMRingReader* r, uint64_t w)
+static void SRM_ReadRemote(SRMRingReader* r, int64_t now, UInt32 frames, Float32* samples)
 {
-    r->primed = false;
-    r->gate = r->primeFrames;
-    const uint64_t parked = (w > r->primeFrames) ? (w - r->primeFrames) : 0;
-    if (parked > r->consumedTo) { r->consumedTo = parked; }
-}
+    const UInt32 count = frames * kNumber_Of_Channels;
+    if (gMute_Master_Value || !SRM_RingValid(r))
+    {
+        gSRM_Playing = false;
+        gSRM_FadeStartTime = kSRM_FadeIdleTime;
+        // Preserve the router's three-packet prebuffer while it is still unpublished.
+        if (gMute_Master_Value || r->advanceSeen) { SRM_ResetReaderSession(r); }
+        vDSP_vclr(samples, 1, count);
+        return;
+    }
 
-static void SRM_RenderSource(SRMSource inSource,
-                             Boolean inRemoteUsable, uint64_t inRemoteWrite,
-                             Boolean inBuiltinUsable, uint64_t inBuiltinWrite,
-                             int64_t inNow, UInt32 inFrames, Float32* outBuffer)
-{
-    if (inSource == kSRM_SourceRemote && inRemoteUsable)
+    const uint64_t written = SRM_RingObserve(r, now);
+    const Boolean fresh = SRM_RingFresh(r, now);
+    const Boolean play = fresh && (gSRM_Playing || r->primed || written - r->consumedTo >= r->gate);
+    if (play != gSRM_Playing && now - gSRM_FadeStartTime >= kSRM_SourceFadeFrames)
     {
-        SRM_RingRender(&gSRM_Remote, inRemoteWrite, inNow, inFrames, outBuffer);
+        gSRM_Playing = play;
+        gSRM_FadeStartTime = now;
     }
-    else if (inSource == kSRM_SourceBuiltin && inBuiltinUsable)
+    const int64_t fadeAt = now - gSRM_FadeStartTime;
+    if (!gSRM_Playing && fadeAt >= kSRM_SourceFadeFrames)
     {
-        SRM_RingRender(&gSRM_Builtin, inBuiltinWrite, inNow, inFrames, outBuffer);
+        // Once stale, discard queued speech rather than replaying it on the next press.
+        if (!fresh) { SRM_ResetReaderSession(r); }
+        vDSP_vclr(samples, 1, count);
+        return;
     }
-    else
+
+    SRM_RingRender(r, written, now, frames, samples);
+    // Fade against silence using sample time so simultaneous clients hear the same mix.
+    if (fadeAt < kSRM_SourceFadeFrames)
     {
-        vDSP_vclr(outBuffer, 1, inFrames * kNumber_Of_Channels);
+        for (UInt32 frame = 0; frame < frames; ++frame)
+        {
+            const int64_t at = fadeAt + frame;
+            const Float32 mix = at <= 0 ? 0.0f :
+                at >= kSRM_SourceFadeFrames ? 1.0f : (Float32)at / kSRM_SourceFadeFrames;
+            for (UInt32 channel = 0; channel < kNumber_Of_Channels; ++channel)
+            {
+                samples[(size_t)frame * kNumber_Of_Channels + channel] *= gSRM_Playing ? mix : 1.0f - mix;
+            }
+        }
     }
+    Float32 gain = kSRM_InputGain * (kEnableVolumeControl ? gVolume_Master_Value : 1.0f);
+    Float32 lo = -1.0f, hi = 1.0f;
+    vDSP_vsmul(samples, 1, &gain, samples, 1, count);
+    vDSP_vclip(samples, 1, &lo, &hi, samples, 1, count);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -696,27 +665,16 @@ static void SRM_RenderSource(SRMSource inSource,
 static int                          gSRM_NotifyToken = NOTIFY_TOKEN_INVALID;
 static const char*                  gSRM_ConsumersName = kSRM_ConsumersNotification;
 
-// TEST SEAM: the offline harnesses (srm_driver_contract_test, srm_io_sim) load this exact
-// production binary in-process — on a machine where the REAL pipeline may be live (installed
-// plug-in in coreaudiod, supervisor daemon, ring producers). Without isolation a harness's
-// StartIO would post the well-known consumers notification, wake the real supervisor, and
-// both would fight over the production rings (observed: the daemon re-initialising
-// /SiriRemoteMicAudio mid-simulation). Setting SRM_IPC_SUFFIX in the harness process's
-// environment moves ALL of this plug-in's IPC names — both shm rings and the consumers
-// notification — into a private namespace. coreaudiod never sets this variable, so the
-// installed plug-in's behavior is byte-identical. Control path only (Initialize).
+// Offline harnesses exercise this same HAL binary in-process with private IPC names.
 static char gSRM_SuffixedRemoteName[32];    // POSIX shm names: <= 31 chars on macOS
-static char gSRM_SuffixedBuiltinName[32];
 static char gSRM_SuffixedConsumersName[96];
 
 static void SRM_ApplyIPCSuffix(void)
 {
     const char* suffix = getenv("SRM_IPC_SUFFIX");
-    if (suffix == NULL || suffix[0] == '\0') { return; }
+    if (!suffix || suffix[0] != '.' || !suffix[1] || strcmp(getprogname(), "coreaudiod") == 0) { return; }
     if (snprintf(gSRM_SuffixedRemoteName, sizeof(gSRM_SuffixedRemoteName), "%s%s",
                  SRM_SHM_NAME, suffix) >= (int)sizeof(gSRM_SuffixedRemoteName) ||
-        snprintf(gSRM_SuffixedBuiltinName, sizeof(gSRM_SuffixedBuiltinName), "%s%s",
-                 SRM_BUILTIN_SHM_NAME, suffix) >= (int)sizeof(gSRM_SuffixedBuiltinName) ||
         snprintf(gSRM_SuffixedConsumersName, sizeof(gSRM_SuffixedConsumersName), "%s%s",
                  kSRM_ConsumersNotification, suffix) >= (int)sizeof(gSRM_SuffixedConsumersName))
     {
@@ -724,7 +682,7 @@ static void SRM_ApplyIPCSuffix(void)
         return;
     }
     gSRM_Remote.shmName = gSRM_SuffixedRemoteName;
-    gSRM_Builtin.shmName = gSRM_SuffixedBuiltinName;
+    gSRM_TestNamespace = true;
     gSRM_ConsumersName = gSRM_SuffixedConsumersName;
     syslog(LOG_NOTICE, "SiriRemoteMic: IPC names suffixed '%s' (test harness)", suffix);
 }
@@ -4892,7 +4850,7 @@ static OSStatus	BlackHole_StartIO(AudioServerPlugInDriverRef inDriver, AudioObje
 #endif
 
     // Attach the external audio source (our router). Safe to call repeatedly; no-op once mapped.
-    SRM_Attach();
+    SRM_AttachRing(&gSRM_Remote);
 
     // First client of a session: start the timeline mapping fresh (no stale-backlog replay,
     // no mapping inherited from a previous session's timeline). Later clients must NOT reset —
@@ -4948,7 +4906,7 @@ static OSStatus	BlackHole_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjec
 #endif
     if (!gDevice_IOIsRunning && !gDevice2_IOIsRunning)
     {
-        SRM_Detach();
+        SRM_DetachRing(&gSRM_Remote);
     }
 
     // Demand detection: mirror of StartIO — a new total of 0 is the ≥1→0 edge (last client
@@ -5120,132 +5078,12 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
     }
 #endif
     
-    // From the external producers to the Application: the router's remote-voice ring while the
-    // Siri button is streaming (its writeIndex advancing), the built-in-mic ring otherwise,
-    // silence when neither is live — with a linear crossfade at every hand-over. Everything on
-    // this path is atomic loads + arithmetic + memcpy (RT-safe).
     if(inOperationID == kAudioServerPlugInIOOperationReadInput)
     {
-        const UInt32 chans = kNumber_Of_Channels;
-        Float32* outMain = (Float32*)ioMainBuffer;
-        const int64_t now = (int64_t)inIOCycleInfo->mInputTime.mSampleTime;
-
-        const Boolean unmuted       = !gMute_Master_Value;
-        const Boolean remoteUsable  = unmuted && SRM_RingValid(&gSRM_Remote);
-        const Boolean builtinUsable = unmuted && SRM_RingValid(&gSRM_Builtin);
-        uint64_t remoteWrite = 0;
-        uint64_t builtinWrite = 0;
-        Boolean remoteFresh = false;
-        Boolean builtinFresh = false;
-        if (remoteUsable)
-        {
-            remoteWrite = SRM_RingObserve(&gSRM_Remote, now);
-            remoteFresh = SRM_RingFresh(&gSRM_Remote, now);
-        }
-        if (builtinUsable)
-        {
-            builtinWrite = SRM_RingObserve(&gSRM_Builtin, now);
-            builtinFresh = SRM_RingFresh(&gSRM_Builtin, now);
-        }
-
-        // READY = fresh and able to put audio in this very window (already primed, or enough
-        // unplayed backlog to prime now). Switching only to a READY source is what lets the
-        // outgoing source keep playing until the incoming one can actually take over — no
-        // silent hole while the incoming ring primes.
-        const Boolean remoteReady = remoteUsable && remoteFresh &&
-            (gSRM_Remote.primed || (remoteWrite - gSRM_Remote.consumedTo) >= gSRM_Remote.gate);
-        const Boolean builtinReady = builtinUsable && builtinFresh &&
-            (gSRM_Builtin.primed || (builtinWrite - gSRM_Builtin.consumedTo) >= gSRM_Builtin.gate);
-
-        // Source selection. The remote OWNS the device while its ring is FRESH (writer advanced
-        // within kSRM_RemoteStaleFrames): its transient underruns re-prime in place exactly as
-        // they did before the fallback existed — no flap to the built-in mic. Only a STALE
-        // remote (Siri button released) hands over, and the remote takes the device back the
-        // moment its resumed stream is ready.
-        SRMSource target = gSRM_Source;
-        switch (gSRM_Source)
-        {
-            case kSRM_SourceRemote:
-                if (!(remoteUsable && remoteFresh))
-                {
-                    target = builtinReady ? kSRM_SourceBuiltin : kSRM_SourceSilence;
-                }
-                break;
-            case kSRM_SourceBuiltin:
-                if (remoteReady)                           { target = kSRM_SourceRemote; }
-                else if (!(builtinUsable && builtinFresh)) { target = kSRM_SourceSilence; }
-                break;
-            case kSRM_SourceSilence:
-            default:
-                if (remoteReady)       { target = kSRM_SourceRemote; }
-                else if (builtinReady) { target = kSRM_SourceBuiltin; }
-                break;
-        }
-
-        // Commit a switch at most once per fade length. The fade is anchored to the TIMELINE
-        // (gSRM_FadeStartTime), so a host re-read of this same window sees target == source and
-        // recomputes the identical mix — the switch itself stays idempotent.
-        if (target != gSRM_Source &&
-            (now - gSRM_FadeStartTime) >= (int64_t)kSRM_SourceFadeFrames)
-        {
-            gSRM_FadeFrom = gSRM_Source;
-            gSRM_Source = target;
-            gSRM_FadeStartTime = now;
-        }
-
-        SRM_RenderSource(gSRM_Source, remoteUsable, remoteWrite, builtinUsable, builtinWrite,
-                         now, inIOBufferFrameSize, outMain);
-
-        // Linear crossfade out of the previous source. The weight is a pure function of the
-        // timeline position, and the outgoing source keeps being rendered position-based until
-        // the fade completes — a half-drained jitter buffer can never splice into the switch.
-        const Boolean fadeInWindow = (now - gSRM_FadeStartTime) < (int64_t)kSRM_SourceFadeFrames;
-        if (fadeInWindow && inIOBufferFrameSize <= kSRM_FadeScratchFrames)
-        {
-            SRM_RenderSource(gSRM_FadeFrom, remoteUsable, remoteWrite,
-                             builtinUsable, builtinWrite,
-                             now, inIOBufferFrameSize, gSRM_FadeScratch);
-            const Float32 fadeStep = 1.0f / (Float32)kSRM_SourceFadeFrames;
-            for (UInt32 frame = 0; frame < inIOBufferFrameSize; ++frame)
-            {
-                const int64_t fadeAt = (now + (int64_t)frame) - gSRM_FadeStartTime;
-                const Float32 incoming =
-                    (fadeAt <= 0) ? 0.0f :
-                    (fadeAt >= (int64_t)kSRM_SourceFadeFrames) ? 1.0f :
-                    (Float32)fadeAt * fadeStep;
-                for (UInt32 channel = 0; channel < chans; ++channel)
-                {
-                    const size_t at = (size_t)frame * chans + channel;
-                    outMain[at] = incoming * outMain[at]
-                                + (1.0f - incoming) * gSRM_FadeScratch[at];
-                }
-            }
-        }
-
-        // Park the live rings nobody is playing (not selected, not fading out): unprimed, at
-        // most primeFrames behind their writer, so a later hand-over starts near-live instead
-        // of replaying minutes of backlog.
-        if (remoteUsable && gSRM_Source != kSRM_SourceRemote &&
-            !(fadeInWindow && gSRM_FadeFrom == kSRM_SourceRemote))
-        {
-            SRM_RingPark(&gSRM_Remote, remoteWrite);
-        }
-        if (builtinUsable && gSRM_Source != kSRM_SourceBuiltin &&
-            !(fadeInWindow && gSRM_FadeFrom == kSRM_SourceBuiltin))
-        {
-            SRM_RingPark(&gSRM_Builtin, builtinWrite);
-        }
-
-        if (gSRM_Source != kSRM_SourceSilence || fadeInWindow)
-        {
-            Float32 gain = kSRM_InputGain * (kEnableVolumeControl ? gVolume_Master_Value : 1.0f);
-            Float32 lo = -1.0f, hi = 1.0f;
-            vDSP_vsmul(outMain, 1, &gain, outMain, 1, inIOBufferFrameSize * chans);
-            vDSP_vclip(outMain, 1, &lo, &hi, outMain, 1, inIOBufferFrameSize * chans);
-        }
-        // A pure-silence cycle already had its buffer cleared by SRM_RenderSource.
+        SRM_ReadRemote(&gSRM_Remote, (int64_t)inIOCycleInfo->mInputTime.mSampleTime,
+                       inIOBufferFrameSize, (Float32*)ioMainBuffer);
     }
-    
+
 #if kDevice_HasOutput
     // From Application to BlackHole
     if(inOperationID == kAudioServerPlugInIOOperationWriteMix)

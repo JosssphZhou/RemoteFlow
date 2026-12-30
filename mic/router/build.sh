@@ -30,22 +30,28 @@ clang -c -O2 -Wall -Wextra -Werror \
     MonitorAudioRing.c \
     -o MonitorAudioRing.o
 
-swiftc \
-    -sdk "$SDK_PATH" \
-    -target "$TARGET" \
-    -import-objc-header router_shim.h \
-    -I"$OPUS_PREFIX/include" \
-    "$OPUS_STATIC" \
-    -framework AVFoundation \
-    ../OpusVoiceDecoder.swift VoiceFrameParser.swift PklgTailReader.swift \
-    MonitorPlayer.swift SiriRemoteMicRouter.swift \
-    SiriRemoteMicRingWriter.o MonitorAudioRing.o \
-    -o srm_router
+build_router() {
+    local output=$1 writer=$2
+    shift 2
+    swiftc -O "$@" \
+        -sdk "$SDK_PATH" \
+        -target "$TARGET" \
+        -import-objc-header router_shim.h \
+        -I"$OPUS_PREFIX/include" \
+        "$OPUS_STATIC" \
+        -framework AVFoundation -framework IOKit \
+        ../OpusVoiceDecoder.swift VoiceFrameParser.swift PklgTailReader.swift \
+        MonitorPlayer.swift SiriRemoteMicRouter.swift \
+        "$writer" MonitorAudioRing.o \
+        -o "$output"
+}
+
+build_router srm_router SiriRemoteMicRingWriter.o
 
 swiftc \
     -sdk "$SDK_PATH" \
     -target "$TARGET" \
-    VoiceFrameParser.swift test_parser.swift \
+    VoiceFrameParser.swift PklgTailReader.swift test_parser.swift \
     -o test_parser
 
 # Jitter-buffer render logic: the one live-audio-only path we can validate offline.
@@ -57,4 +63,14 @@ clang -O2 -Wall -Wextra -Werror \
 
 ./test_parser
 ./test_monitor_ring
+if [[ "${1:-}" == "--test-stream" ]]; then
+    workspace=$(mktemp -d "${TMPDIR:-/private/tmp}/srm-test.XXXXXXXX")
+    trap 'rm -f "$workspace"/{writer.o,router,stream}; rmdir "$workspace"' EXIT
+    clang -O2 -Wall -Wextra -Werror -DSRM_OFFLINE_TEST -mmacosx-version-min="$MACOS_MIN" \
+        -c SiriRemoteMicRingWriter.c -o "$workspace/writer.o"
+    build_router "$workspace/router" "$workspace/writer.o" -D SRM_OFFLINE_TEST
+    clang -O2 -Wall -Wextra -Werror -DSRM_OFFLINE_TEST -I"$OPUS_PREFIX/include" \
+        test_stream.c "$OPUS_STATIC" -o "$workspace/stream"
+    "$workspace/stream" "$workspace/router"
+fi
 echo "router build: PASS"

@@ -14,6 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "SiriRemoteMicIPC.h"
+#include "../router/SiriRemoteMicRingWriter.h"
+
+#ifndef SRM_OFFLINE_TEST
+#error "The contract test requires an isolated ring"
+#endif
 
 enum {
     kObjectID_PlugIn = kAudioObjectPlugInObject,
@@ -715,6 +721,61 @@ static void check_io_contract(AudioServerPlugInDriverRef driver)
     CHECK(status == noErr, "StopIO status=%d", status);
 }
 
+static void check_router_handoff(AudioServerPlugInDriverRef driver, const char *name)
+{
+    const mode_t original = umask(0);
+    const int invalid = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0644);
+    umask(original);
+    CHECK(invalid >= 0, "create preexisting ring: %s", strerror(errno));
+    if (invalid < 0) { return; }
+    CHECK(srm_prepare_ring() < 0 && errno == EACCES, "accepted world-readable ring");
+    struct stat info;
+    CHECK(fstat(invalid, &info) == 0 && info.st_size == 0, "mutated unexpected ring");
+    close(invalid);
+    CHECK(shm_unlink(name) == 0, "unlink private fixture");
+
+    // Real startup order: supervisor prepares the empty ring, StartIO attaches,
+    // then the demand signal launches the router and it prebuffers three frames.
+    CHECK(srm_prepare_ring() == 0, "prepare ring: %s", strerror(errno));
+    CHECK((*driver)->StartIO(driver, kObjectID_Device, 1) == noErr, "router test StartIO");
+    CHECK(srm_ring_writer_open() == 0, "writer: %s", srm_ring_writer_last_error());
+    int16_t voice[960];
+    float out[512];
+    AudioServerPlugInIOCycleInfo cycle = {0};
+    for (unsigned packet = 0; packet < 6; ++packet)
+    {
+        if (packet < 5)
+        {
+            const int16_t level = packet == 0 ? 8192 : 16384;
+            for (unsigned i = 0; i < 960; ++i) { voice[i] = level; }
+            CHECK(srm_ring_writer_write_int16(voice, 960) == 0, "write packet %u", packet);
+            if (packet == 2) { srm_ring_writer_set_active(1); }
+        }
+        else { srm_ring_writer_close(); }
+
+        cycle.mInputTime.mSampleTime = packet * 960;
+        memset(out, 0xff, sizeof(out));
+        CHECK((*driver)->DoIOOperation(driver, kObjectID_Device, kObjectID_Stream_Input, 1,
+                                        kAudioServerPlugInIOOperationReadInput, 512, &cycle, out, NULL) == noErr,
+              "ReadInput packet %u", packet);
+        if (packet == 4)
+        {
+            CHECK(out[511] == 0.25f, "first packet lost after priming: %.3f", out[511]);
+        }
+        else
+        {
+            for (unsigned i = 0; i < 512; ++i)
+            {
+                if (out[i] == 0.0f) { continue; }
+                CHECK(0, "expected silence packet %u sample %u", packet, i);
+                break;
+            }
+        }
+    }
+    CHECK((*driver)->StopIO(driver, kObjectID_Device, 1) == noErr, "router test StopIO");
+    CHECK(shm_unlink(name) == 0, "unlink test ring");
+}
+
 int main(int argumentCount, char **arguments)
 {
     if (argumentCount != 2)
@@ -723,11 +784,10 @@ int main(int argumentCount, char **arguments)
         return 2;
     }
 
-    // Private IPC namespace (read by the driver's Initialize): keeps this offline test from
-    // waking the machine's real capture supervisor via the consumers notification, and from
-    // attaching whatever live producers left in the production shm rings. This test creates
-    // no rings, so with the suffix the driver's ReadInput must serve silence.
-    setenv("SRM_IPC_SUFFIX", ".contract", 1);
+    char suffix[16], name[32];
+    snprintf(suffix, sizeof(suffix), ".c%08x", arc4random());
+    snprintf(name, sizeof(name), "%s%s", SRM_SHM_NAME, suffix);
+    if (setenv("SRM_IPC_SUFFIX", suffix, 1) != 0) { return 2; }
 
     void *bundle = dlopen(arguments[1], RTLD_NOW | RTLD_LOCAL);
     if (bundle == NULL)
@@ -760,6 +820,7 @@ int main(int argumentCount, char **arguments)
             check_all_published_properties(driver);
             check_reconciliation_stability(driver);
             check_io_contract(driver);
+            check_router_handoff(driver, name);
         }
     }
     CHECK(gUnexpectedNotifications == 0,

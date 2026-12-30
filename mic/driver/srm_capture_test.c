@@ -1,21 +1,21 @@
-// M2a consumer: open "Siri Remote Mic" through CoreAudio and verify that input samples arrive.
+// Report signal levels from the virtual input without saving audio.
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <math.h>
-#include <fcntl.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <notify.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
-#include "SiriRemoteMicShared.h"
 
 typedef struct {
     double sumSquares;
     float peak;
     uint64_t sampleCount;
+    uint64_t audibleSamples;
+    _Atomic uint64_t observed;
 } CaptureStats;
 
 static OSStatus capture_callback(AudioObjectID device,
@@ -47,143 +47,59 @@ static OSStatus capture_callback(AudioObjectID device,
             const float value = samples[sampleIndex];
             stats->sumSquares += (double)value * value;
             const float magnitude = fabsf(value);
+            if (magnitude > 0.001f) { ++stats->audibleSamples; }
             if (magnitude > stats->peak) { stats->peak = magnitude; }
         }
         stats->sampleCount += count;
     }
+    atomic_store_explicit(&stats->observed, stats->audibleSamples, memory_order_relaxed);
     return noErr;
 }
 
-static int copy_device_name(AudioDeviceID device, char *name, size_t capacity)
+static AudioDeviceID remote_microphone(void)
 {
-    CFStringRef value = NULL;
-    UInt32 size = sizeof(value);
+    CFStringRef uid = CFSTR("SiriRemoteMic_UID");
+    AudioDeviceID device = kAudioObjectUnknown;
+    UInt32 size = sizeof(device);
     AudioObjectPropertyAddress property = {
-        kAudioObjectPropertyName,
+        kAudioHardwarePropertyTranslateUIDToDevice,
         kAudioObjectPropertyScopeGlobal,
         kAudioObjectPropertyElementMain
     };
-    if (AudioObjectGetPropertyData(device, &property, 0, NULL, &size, &value) != noErr ||
-        value == NULL)
-    {
-        return 0;
-    }
-    const Boolean copied = CFStringGetCString(value, name, (CFIndex)capacity, kCFStringEncodingUTF8);
-    CFRelease(value);
-    return copied;
-}
+    OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &property,
+        sizeof(uid), &uid, &size, &device);
+    if (status != noErr || device == kAudioObjectUnknown) { return kAudioObjectUnknown; }
 
-static AudioDeviceID find_device(const char *wantedName)
-{
-    AudioObjectPropertyAddress property = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 size = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &property, 0, NULL, &size) != noErr)
-    {
-        return kAudioObjectUnknown;
-    }
-
-    AudioDeviceID *devices = malloc(size);
-    if (devices == NULL) { return kAudioObjectUnknown; }
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &property, 0, NULL, &size, devices) != noErr)
-    {
-        free(devices);
-        return kAudioObjectUnknown;
-    }
-
-    AudioDeviceID match = kAudioObjectUnknown;
-    const UInt32 count = size / sizeof(*devices);
-    for (UInt32 index = 0; index < count; ++index)
-    {
-        char name[256] = {0};
-        if (copy_device_name(devices[index], name, sizeof(name)) && strcmp(name, wantedName) == 0)
-        {
-            match = devices[index];
-            break;
-        }
-    }
-    free(devices);
-    return match;
-}
-
-static void print_input_format(AudioDeviceID device)
-{
     AudioStreamBasicDescription format = {0};
-    UInt32 size = sizeof(format);
-    AudioObjectPropertyAddress property = {
-        kAudioDevicePropertyStreamFormat,
-        kAudioDevicePropertyScopeInput,
-        kAudioObjectPropertyElementMain
-    };
-    const OSStatus status = AudioObjectGetPropertyData(device, &property, 0, NULL, &size, &format);
-    if (status != noErr)
+    size = sizeof(format);
+    property.mSelector = kAudioDevicePropertyStreamFormat;
+    property.mScope = kAudioObjectPropertyScopeInput;
+    status = AudioObjectGetPropertyData(device, &property, 0, NULL, &size, &format);
+    if (status != noErr || format.mFormatID != kAudioFormatLinearPCM ||
+        !(format.mFormatFlags & kAudioFormatFlagIsFloat) || format.mSampleRate != 48000 ||
+        format.mChannelsPerFrame != 1 || format.mBytesPerFrame != sizeof(float))
     {
-        printf("srm_capture_test: input format unavailable: %d\n", status);
-        return;
+        return kAudioObjectUnknown;
     }
-    char id[5] = {
-        (char)(format.mFormatID >> 24),
-        (char)(format.mFormatID >> 16),
-        (char)(format.mFormatID >> 8),
-        (char)format.mFormatID,
-        '\0'
-    };
-    printf("srm_capture_test: format=%s flags=0x%x rate=%.0f channels=%u bits=%u bytes/frame=%u\n",
-           id, format.mFormatFlags, format.mSampleRate, format.mChannelsPerFrame,
-           format.mBitsPerChannel, format.mBytesPerFrame);
+    return device;
 }
 
-static void inspect_shared_source(void)
+int main(int argc, char **argv)
 {
-    int fd = shm_open(SRM_SHM_NAME, O_RDONLY, 0);
-    if (fd < 0)
+    char *end = NULL;
+    const bool waitForVoice = argc == 2 && !strcmp(argv[1], "--wait-for-voice");
+    const long seconds = waitForVoice ? 300 : (argc == 2 ? strtol(argv[1], &end, 10) : 15);
+    if (argc > 2 || (end && *end) || seconds < 1 || (!waitForVoice && seconds > 60) || geteuid() == 0)
     {
-        perror("srm_capture_test: shm_open");
-        return;
+        fprintf(stderr, "Run as your desktop user with a duration from 1 to 60 seconds.\n");
+        return 64;
     }
-    SRMSharedMemory *shared = mmap(NULL, sizeof(*shared), PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (shared == MAP_FAILED)
-    {
-        perror("srm_capture_test: mmap");
-        return;
-    }
-
-    const uint64_t writeIndex = atomic_load_explicit(&shared->writeIndex, memory_order_acquire);
-    const uint32_t sampleFrames = 480;
-    double sumSquares = 0.0;
-    float peak = 0.0f;
-    for (uint32_t offset = 0; offset < sampleFrames; ++offset)
-    {
-        const uint64_t frame = writeIndex - sampleFrames + offset;
-        for (uint32_t channel = 0; channel < SRM_CHANNELS; ++channel)
-        {
-            const float value = shared->ring[(frame % SRM_RING_FRAMES) * SRM_CHANNELS + channel];
-            sumSquares += (double)value * value;
-            if (fabsf(value) > peak) { peak = fabsf(value); }
-        }
-    }
-    const double rms = sqrt(sumSquares / (sampleFrames * SRM_CHANNELS));
-    printf("srm_capture_test: source write=%llu active=%u rms=%.6f peak=%.6f\n",
-           (unsigned long long)writeIndex,
-           atomic_load_explicit(&shared->producerActive, memory_order_acquire), rms, peak);
-    munmap(shared, sizeof(*shared));
-}
-
-int main(void)
-{
-    inspect_shared_source();
-
-    const AudioDeviceID device = find_device("Siri Remote Mic");
+    const AudioDeviceID device = remote_microphone();
     if (device == kAudioObjectUnknown)
     {
-        fprintf(stderr, "srm_capture_test: Siri Remote Mic not found\n");
+        fprintf(stderr, "Siri Remote Mic not available as a 48 kHz mono input.\n");
         return 1;
     }
-    print_input_format(device);
 
     CaptureStats stats = {0};
     AudioDeviceIOProcID callback = NULL;
@@ -202,20 +118,36 @@ int main(void)
         return 1;
     }
 
-    sleep(3);
+    printf("Siri Remote Mic open for %ld s. Hold Siri, speak, then release.\n", seconds);
+    fflush(stdout);
+    int token = -1;
+    notify_register_check("io.github.josssphzhou.RemoteFlow.Mic.metrics", &token);
+    uint64_t latest = 0, previous = 0;
+    int quiet = 0;
+    for (int tick = 0; tick < seconds * 4; ++tick) {
+        usleep(250000);
+        if (token >= 0) notify_get_state(token, &latest);
+        const uint64_t count = atomic_load_explicit(&stats.observed, memory_order_relaxed);
+        quiet = count == previous && count >= 2400 ? quiet + 1 : 0;
+        if (waitForVoice && quiet >= 4) break;
+        previous = count;
+    }
+    if (token >= 0) notify_cancel(token);
+    printf("lines=%u matched=%u voice=%u decoded=%u\n", (unsigned)(latest >> 48),
+           (unsigned)((latest >> 32) & 65535), (unsigned)((latest >> 16) & 65535), (unsigned)(latest & 65535));
     AudioDeviceStop(device, callback);
     AudioDeviceDestroyIOProcID(device, callback);
 
     const double rms = stats.sampleCount == 0 ? 0.0 : sqrt(stats.sumSquares / stats.sampleCount);
-    printf("srm_capture_test: samples=%llu rms=%.6f peak=%.6f\n",
-           (unsigned long long)stats.sampleCount, rms, stats.peak);
-
-    // The producer writes a 0.25-amplitude sine. Leave generous bounds for device gain controls.
-    if (stats.sampleCount == 0 || rms < 0.05 || stats.peak < 0.10f)
+    printf("samples=%llu rms=%.6f peak=%.6f audible_samples=%llu\n",
+           (unsigned long long)stats.sampleCount, rms, stats.peak,
+           (unsigned long long)stats.audibleSamples);
+    // Require sustained signal rather than a click when the device opens.
+    if (!isfinite(rms) || rms < 0.0001 || stats.peak < 0.002f || stats.audibleSamples < 2400)
     {
-        fprintf(stderr, "srm_capture_test: FAIL — input is silent or missing\n");
+        fprintf(stderr, "FAIL: no sustained audio. Check microphone permission and the capture service.\n");
         return 2;
     }
-    printf("srm_capture_test: PASS — shared-memory audio reached a CoreAudio consumer\n");
+    puts("PASS: Siri Remote Mic delivered non-silent audio through CoreAudio.");
     return 0;
 }

@@ -8,7 +8,10 @@ cd "$(dirname "$0")"
 SDK="$(xcrun --show-sdk-path --sdk macosx)"
 DRIVER="SiriRemoteMic.driver"
 EXE="SiriRemoteMic"
-CAPTURE_APP="SiriRemoteMicCaptureTest.app"
+# File Provider can add Finder metadata while codesign is sealing a synced app.
+CAPTURE_STAGE="$(mktemp -d "${TMPDIR:-/private/tmp}/srm-probe.XXXXXXXX")"
+trap 'rmdir "$CAPTURE_STAGE" 2>/dev/null || true' EXIT
+CAPTURE_APP="$CAPTURE_STAGE/SiriRemoteMicCaptureTest.app"
 MACOS_MIN="${HYPERVIBE_MACOS_MIN:-13.0}"
 DRIVER_VERSION="${HYPERVIBE_VERSION:-0.1.0}"
 BUILD_NUMBER="${HYPERVIBE_BUILD_NUMBER:-1}"
@@ -26,7 +29,6 @@ if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
 fi
 
 rm -rf "$DRIVER"
-rm -rf "$CAPTURE_APP"
 mkdir -p "$DRIVER/Contents/MacOS"
 mkdir -p "$CAPTURE_APP/Contents/MacOS"
 cp Info.plist "$DRIVER/Contents/Info.plist"
@@ -57,7 +59,8 @@ clang -O2 -Wall -Wextra -Werror srm_usage_monitor.c \
     -framework CoreFoundation -framework CoreAudio \
     -o srm_usage_monitor
 clang -O2 -Wall -Wextra -Werror srm_notify_listener.c -o srm_notify_listener
-clang -O2 -Wall -Wextra -Werror srm_driver_contract_test.c \
+clang -O2 -Wall -Wextra -Werror -DSRM_OFFLINE_TEST \
+    srm_driver_contract_test.c ../router/SiriRemoteMicRingWriter.c \
     -framework CoreFoundation -framework CoreAudio \
     -o srm_driver_contract_test
 clang -O2 -Wall -Wextra -Werror -isysroot "$SDK" srm_io_sim.c \
@@ -75,13 +78,14 @@ else
     echo "! capture test ad-hoc signed (set SRM_CAPTURE_SIGN_IDENTITY for stable TCC identity)"
 fi
 
+codesign --verify --deep --strict "$CAPTURE_APP"
+rm -rf SiriRemoteMicCaptureTest.app
+mv "$CAPTURE_APP" .
 echo "✓ built $DRIVER"
 codesign -dv "$DRIVER" 2>&1 | grep -E 'Identifier|Signature' || true
 "./srm_driver_contract_test" "$DRIVER/Contents/MacOS/$EXE"
 # coreaudiod-style IO simulation (~9 s, 3 phases): proves ReadInput continuity, idempotency
 # under a second client, resync recovery, no full-scale garbage, the device clock rate, AND the
-# built-in-mic fallback (remote fresh -> remote; remote stale -> built-in ring within
-# kSRM_RemoteStaleFrames; remote resume -> back; crossfaded switches; clean silence when the
-# built-in ring is absent) — offline.
+# isolation of the legacy built-in ring while remote data is absent.
 "./srm_io_sim" "$DRIVER/Contents/MacOS/$EXE"
 echo "system install remains fail-closed in ./install.sh; do not bypass without explicit approval"

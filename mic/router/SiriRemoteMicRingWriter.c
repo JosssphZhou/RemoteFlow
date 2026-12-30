@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../driver/SiriRemoteMicShared.h"
+#include "../driver/SiriRemoteMicIPC.h"
 
 static int gFileDescriptor = -1;
 static SRMSharedMemory *gShared = NULL;
@@ -33,38 +33,10 @@ int srm_ring_writer_open(void)
 {
     if (gShared != NULL) { return 0; }
 
-    // macOS POSIX shm objects do not support fchmod. Clear the mask only around the
-    // first open so _coreaudiod can map a newly-created object read-only.
-    const mode_t previousMask = umask(0);
-    const int descriptor = shm_open(SRM_SHM_NAME, O_CREAT | O_RDWR, 0666);
-    umask(previousMask);
+    const int descriptor = srm_open_writer_ring();
     if (descriptor < 0)
     {
-        set_error("shm_open(%s): %s", SRM_SHM_NAME, strerror(errno));
-        return -1;
-    }
-
-    struct stat information = {0};
-    if (fstat(descriptor, &information) != 0)
-    {
-        set_error("fstat(%s): %s", SRM_SHM_NAME, strerror(errno));
-        close(descriptor);
-        return -1;
-    }
-    if (information.st_size == 0)
-    {
-        if (ftruncate(descriptor, (off_t)sizeof(SRMSharedMemory)) != 0)
-        {
-            set_error("ftruncate(%s): %s", SRM_SHM_NAME, strerror(errno));
-            close(descriptor);
-            return -1;
-        }
-    }
-    else if (information.st_size < (off_t)sizeof(SRMSharedMemory))
-    {
-        set_error("shared-memory object is too small: %lld < %zu",
-                  (long long)information.st_size, sizeof(SRMSharedMemory));
-        close(descriptor);
+        set_error("cannot open private audio ring: %s", strerror(errno));
         return -1;
     }
 

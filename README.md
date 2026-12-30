@@ -31,7 +31,7 @@
 
 ## What RemoteFlow is
 
-RemoteFlow is an open-source Mac menu bar app for the Siri Remote. Hold the voice button to dictate into a note using your Mac’s microphone. Press TV to bring up a wheel of apps, websites and keyboard shortcuts. Give the same button a different job in each app.
+RemoteFlow is an open-source Mac menu bar app for the Siri Remote. Hold the voice button to dictate into a note using the microphone selected in your dictation app. Press TV to bring up a wheel of apps, websites and keyboard shortcuts. Give the same button a different job in each app.
 
 ## Why RemoteFlow
 
@@ -56,6 +56,12 @@ The wheel in [codex-siri-remote](https://github.com/luobosibing2/codex-siri-remo
 3. In **Privacy & Security**, allow **Accessibility** for keyboard and pointer actions and **Input Monitoring** for remote input. If your Mac lists control permissions under system and app protection overrides, select RemoteFlow there. Restart RemoteFlow if prompted. Switching desktops or running AppleScript may also prompt you for Automation access.
 4. Choose the recommended layout, start blank or copy a HyperVibe profile. The original stays untouched. Only import profiles you trust. Shell and AppleScript actions can run commands on your Mac.
 
+### Use the remote’s microphone (experimental)
+
+[Download RemoteFlow Mic](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-Mic-arm64.zip) | [Install or remove it](mic/setup/README.md)
+
+On a Mac without a microphone, you can use the mic in a third-generation USB-C Siri Remote. Install this optional add-on separately from Beta 2. It requires Apple PacketLogger and administrator approval. Select **Siri Remote Mic** in your dictation app, then hold the side button to speak. Release it for silence. Live Bluetooth diagnostics stay active while an app uses this input.
+
 ### Try the setup in the film
 
 1. Click **Play / Pause** on the onscreen remote. Leave **All apps** selected, or choose **Add…** from that menu to make a profile for Notes. Unchanged buttons inherit the global settings.
@@ -69,7 +75,7 @@ The **…** menu also opens **Wheel** and **Tuning**. Select the center button f
 
 | Button | Action |
 | --- | --- |
-| Siri / voice | Hold Fn for dictation through the Mac microphone |
+| Siri / voice | Hold Fn for dictation through the selected input |
 | TV | Open or close the wheel |
 | Back | Delete, hold to repeat, or cancel the wheel |
 | Play / Pause | Return |

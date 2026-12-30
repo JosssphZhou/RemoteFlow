@@ -8,5 +8,11 @@ MACOS_MIN="${HYPERVIBE_MACOS_MIN:-13.0}"
 clang -O2 -Wall -Wextra -Werror \
     -isysroot "$SDK_PATH" \
     -mmacosx-version-min="$MACOS_MIN" \
-    srm_captured.c -o srm_captured
+    -framework CoreFoundation -framework CoreAudio srm_captured.c -o srm_captured
 echo "✓ built srm_captured"
+if [[ ${1:-} == --test ]]; then
+    tmp=$(mktemp -d /private/tmp/RemoteFlowTrace.XXXXXXXX)
+    trap 'rm -f "$tmp/test"; rmdir "$tmp"' EXIT
+    clang -O2 -Wall -Wextra -Werror test_trace_session.c -framework CoreFoundation -o "$tmp/test"
+    (cd "$tmp" && ./test)
+fi

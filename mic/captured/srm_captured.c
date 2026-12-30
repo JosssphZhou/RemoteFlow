@@ -1,272 +1,158 @@
-//
-//  srm_captured.c — the "Siri Remote Mic" capture daemon.
-//
-//  Runs as root from a LaunchDaemon. It exists to answer demand: the HAL plug-in broadcasts
-//  `au.holodata.SiriRemoteMic.consumers` whenever an app opens or closes the virtual mic device
-//  (state = number of devices with IO running; treat >=1 as "in use"). This daemon watches that
-//  notification and runs the heavy, privileged capture pipeline — PacketLogger (HCI sniff) feeding
-//  srm_router (voice extraction → shared-memory ring the plug-in reads) — ONLY while some app is
-//  actually using the device. Idle apps cost nothing; the moment one selects "Siri Remote Mic",
-//  the remote's audio starts flowing with no manual scripts and no sudo prompt.
-//
-//  WHY ROOT: PacketLogger's HCI capture and the MobileBluetooth debug traces both require root.
-//  A LaunchDaemon is the standard way to grant exactly that, once, instead of a per-use password.
-//  The pipeline binaries are unchanged from the validated manual path; this only orchestrates them.
-//
-//  BUILD:   ./build.sh          INSTALL: ./install.sh (needs sudo)          REMOVE: ./uninstall.sh
-//
-
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <unistd.h>
-#include <errno.h>
+// RemoteFlow's optional input. Audio clients start the stream, never the login session.
+#include <CoreAudio/CoreAudio.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <notify.h>
+#include <os/log.h>
 #include <signal.h>
 #include <spawn.h>
-#include <time.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
-#include <notify.h>
-#include <dispatch/dispatch.h>
+#include "../driver/SiriRemoteMicIPC.h"
 
-extern char **environ;
+#define SUPPORT "/Library/Application Support/SiriRemoteMic"
+#include "TraceSession.h"
+#define ROUTER SUPPORT "/srm_router"
+#define LOGGER SUPPORT "/PacketLogger.app/Contents/Resources/packetlogger"
+#define NOTIFICATION "au.holodata.SiriRemoteMic.consumers"
 
-// --- fixed paths (see install.sh — the router is copied next to this binary) -------------------
-#define NOTIF_NAME    "au.holodata.SiriRemoteMic.consumers"
-#define PKLG_PATH     "/tmp/srm_captured.pklg"
-#define PACKETLOGGER  "/Applications/PacketLogger.app/Contents/Resources/packetlogger"
-#define ROUTER_PATH   "/Library/Application Support/SiriRemoteMic/srm_router"
-#define BT_DEBUG_DOMAIN "/Library/Preferences/com.apple.MobileBluetooth.debug"
+static pid_t logger = -1, router = -1;
+static int token;
+static dispatch_source_t watchdog;
+static bool stopping;
+static unsigned retries;
 
-// A brief grace period before tearing the pipeline down after the last app closes the device.
-// Apps routinely close-then-reopen the input (device format changes, call renegotiation); without
-// this every such blip would restart PacketLogger. 3 s is imperceptible yet absorbs the churn.
-#define STOP_DEBOUNCE_SECONDS 3
-
-static pid_t g_packetlogger = -1;
-static pid_t g_router = -1;
-static int   g_pipeline_up = 0;
-static int   g_hci_ready = 0;
-static dispatch_source_t g_stop_timer = NULL;
-
-static void logmsg(const char *fmt, ...)
+static AudioDeviceID microphone(void)
 {
-    char ts[32];
-    time_t now = time(NULL);
-    struct tm tmv;
-    localtime_r(&now, &tmv);
-    strftime(ts, sizeof ts, "%H:%M:%S", &tmv);
-    va_list ap;
-    va_start(ap, fmt);
-    fprintf(stderr, "[srm_captured %s] ", ts);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-    va_end(ap);
-    fflush(stderr);
+    CFStringRef uid = CFSTR("SiriRemoteMic_UID");
+    AudioDeviceID device = kAudioObjectUnknown;
+    UInt32 size = sizeof device;
+    AudioObjectPropertyAddress address = { kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, sizeof uid, &uid,
+                                   &size, &device) != noErr) return kAudioObjectUnknown;
+    return device;
 }
 
-// posix_spawn a child, return its pid (or -1). argv[0] is conventionally the program name.
-static pid_t spawn_child(const char *path, char *const argv[])
+static bool in_use(void)
 {
-    pid_t pid = -1;
-    int rc = posix_spawn(&pid, path, NULL, NULL, argv, environ);
-    if (rc != 0) {
-        logmsg("spawn %s failed: %s", path, strerror(rc));
+    uint64_t count = 0;
+    if (notify_get_state(token, &count) != NOTIFY_STATUS_OK || !count) return false;
+    // The Darwin notification alone is untrusted. Confirm an actual recording client.
+    AudioDeviceID device = microphone();
+    UInt32 active = 0, size = sizeof active;
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    return device && AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &active) == noErr && active;
+}
+
+static pid_t spawn_stream(const char *path, char *const argv[], int in, int out)
+{
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t flags;
+    if (posix_spawn_file_actions_init(&actions)) return -1;
+    if (posix_spawnattr_init(&flags)) {
+        posix_spawn_file_actions_destroy(&actions);
         return -1;
     }
+    char *const env[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "LANG=C", NULL };
+    pid_t pid = -1;
+    if (posix_spawnattr_setflags(&flags, POSIX_SPAWN_CLOEXEC_DEFAULT) ||
+        (in >= 0 ? posix_spawn_file_actions_adddup2(&actions, in, STDIN_FILENO)
+                 : posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) ||
+        (out >= 0 ? posix_spawn_file_actions_adddup2(&actions, out, STDOUT_FILENO)
+                  : posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)) ||
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
+        posix_spawn(&pid, path, &actions, &flags, argv, env)) pid = -1;
+    posix_spawnattr_destroy(&flags);
+    posix_spawn_file_actions_destroy(&actions);
     return pid;
 }
 
-static void spawn_and_wait(const char *path, char *const argv[])
+static void stop_stream(void)
 {
-    pid_t pid = spawn_child(path, argv);
-    if (pid > 0) waitpid(pid, NULL, 0);
+    if (logger <= 0 && router <= 0) { end_diagnostics(); return; }
+    stopping = true;
+    if (logger > 0) kill(logger, SIGKILL);
+    if (router > 0) kill(router, SIGTERM);
+    if (!end_diagnostics()) os_log_error(OS_LOG_DEFAULT, "RemoteFlow could not restore Bluetooth diagnostics");
 }
 
-static int packetlogger_available(void)
+static void start_stream(void)
 {
-    return access(PACKETLOGGER, X_OK) == 0;
-}
-
-// Enable the Bluetooth HCI debug traces PacketLogger needs to see the remote's voice notifications
-// (RawAudioTrace) and defeat the profile-required wall (HCISkipAuth). These reset on reboot, so the
-// daemon re-asserts them; SIGUSR1 (-30) makes bluetoothd reload debug config WITHOUT disconnecting.
-static void ensure_hci_traces(void)
-{
-    char *dargs[] = {
-        "defaults", "write", BT_DEBUG_DOMAIN, "HCITraces", "-dict",
-        "StackDebugEnabled", "-bool", "true",
-        "HCILiveTraces",     "-bool", "true",
-        "HCIFileTraces",     "-bool", "true",
-        "RawAudioTrace",     "-bool", "true",
-        "HIDTrace",          "-bool", "true",
-        "HCISkipAuth",       "-bool", "true",
-        NULL
-    };
-    spawn_and_wait("/usr/bin/defaults", dargs);
-    char *kargs[] = { "killall", "-30", "bluetoothd", NULL };
-    spawn_and_wait("/usr/bin/killall", kargs);
-    g_hci_ready = 1;
-    logmsg("HCI debug traces asserted");
-}
-
-// The FIRST PacketLogger launch after a boot pays a ~6 s cold dyld/framework load (measured: the
-// very first start_pipeline of a boot logs ~6 s "pipeline up"; every later one is ~0.2 s once its
-// code is cached). Pay that cost ONCE here at daemon startup — which runs at boot, before any app
-// needs the mic — so the user's first real demand starts warm (~0.2 s). A throwaway capture we
-// immediately discard; nothing reads it. Runs synchronously before the demand watch is armed: a
-// device already in use at boot is still handled, because main() reads demand STATE for ground
-// truth after this returns (a missed edge during the warm-up does not lose the start).
-static void prewarm_packetlogger(void)
-{
-    const char *warm = "/tmp/srm_prewarm.pklg";
-    unlink(warm);
-    char *plargs[] = { "packetlogger", "convert", "-o", (char *)warm, NULL };
-    pid_t pid = spawn_child(PACKETLOGGER, plargs);
-    if (pid <= 0) return;
-    // Wait until it has faulted in its frameworks and written the first HCI bytes — that write IS
-    // the cold cost being paid. Capped generously to tolerate a genuine post-boot cold launch.
-    for (int i = 0; i < 200; ++i) {                 // up to 10 s
-        struct stat st;
-        if (stat(warm, &st) == 0 && st.st_size > 0) break;
-        usleep(50 * 1000);
+    int fds[2];
+    if (router > 0 || logger > 0 || pipe(fds)) return;
+    if (!begin_diagnostics()) { close(fds[0]); close(fds[1]); return; }
+    stopping = false;
+    char *const reader[] = { ROUTER, "--live-remote", "--quiet", NULL };
+    char *const writer[] = { LOGGER, "convert", "-s", "-f", "anhdtr", NULL };
+    router = spawn_stream(ROUTER, reader, fds[0], -1);
+    if (router > 0) logger = spawn_stream(LOGGER, writer, -1, fds[1]);
+    close(fds[0]);
+    close(fds[1]);
+    if (router <= 0 || logger <= 0) {
+        os_log_error(OS_LOG_DEFAULT, "RemoteFlow Mic could not start its audio services");
+        stop_stream();
     }
-    usleep(200 * 1000);                             // small margin past the first write
-    kill(pid, SIGKILL);
-    waitpid(pid, NULL, 0);                          // reaped here, before the SIGCHLD source exists
-    unlink(warm);
-    logmsg("PacketLogger pre-warmed");
 }
 
-static void start_pipeline(void)
+static void reconcile(void)
 {
-    if (g_pipeline_up) return;
-    if (!packetlogger_available()) {
-        logmsg("PacketLogger missing — remote voice capture remains disabled");
+    if (in_use()) {
+        if (logger < 0 && router < 0 && retries < 4) { ++retries; start_stream(); }
         return;
     }
-    // Full Setup never bundles PacketLogger. If the user installs it after this daemon starts,
-    // prepare HCI capture lazily on the first real demand; no reboot or daemon reload is required.
-    if (!g_hci_ready) ensure_hci_traces();
-
-    g_pipeline_up = 1;
-    logmsg("demand active → starting capture pipeline");
-
-    unlink(PKLG_PATH);
-    char *plargs[] = { "packetlogger", "convert", "-o", PKLG_PATH, NULL };
-    g_packetlogger = spawn_child(PACKETLOGGER, plargs);
-    if (g_packetlogger < 0) { g_pipeline_up = 0; return; }
-
-    // Wait until PacketLogger's lossless file exists and is growing before the router tails it
-    // (the router treats a missing/empty file as an error). ~5 s cap; it normally appears instantly.
-    for (int i = 0; i < 100; ++i) {
-        struct stat st;
-        if (stat(PKLG_PATH, &st) == 0 && st.st_size > 0) break;
-        usleep(50 * 1000);
-    }
-
-    char *rargs[] = { "srm_router", "--pklg", PKLG_PATH, NULL };
-    g_router = spawn_child(ROUTER_PATH, rargs);
-    if (g_router < 0) logmsg("router failed to start — pipeline degraded");
-    else logmsg("pipeline up (packetlogger=%d router=%d)", g_packetlogger, g_router);
-}
-
-static void stop_pipeline(void)
-{
-    if (!g_pipeline_up) return;
-    g_pipeline_up = 0;
-    logmsg("demand idle → stopping capture pipeline");
-    // SIGKILL, and NEVER a blocking waitpid here. This handler runs on the main dispatch queue; an
-    // earlier version sent SIGINT then `waitpid(..., 0)` and hung the whole daemon when the router
-    // didn't exit promptly from its tail loop — a stuck teardown froze all future demand handling.
-    // SIGKILL can't be caught or delayed, and the SIGCHLD source below reaps the zombies async. The
-    // router/PacketLogger have no state worth flushing here (the .pklg is transient), so this is safe.
-    if (g_router > 0)       { kill(g_router, SIGKILL); g_router = -1; }
-    if (g_packetlogger > 0) { kill(g_packetlogger, SIGKILL); g_packetlogger = -1; }
-    unlink(PKLG_PATH);
-}
-
-static void cancel_stop_timer(void)
-{
-    if (g_stop_timer) { dispatch_source_cancel(g_stop_timer); g_stop_timer = NULL; }
-}
-
-// React to the plug-in's demand edge. state>=1 → in use, state==0 → idle. We also read state on
-// startup for ground truth (an app may already be using the device before the daemon loaded).
-static void handle_demand(int token)
-{
-    uint64_t state = 0;
-    notify_get_state(token, &state);
-    if (state >= 1) {
-        cancel_stop_timer();        // a re-open cancels a pending teardown
-        start_pipeline();
-    } else {
-        if (g_stop_timer) return;   // teardown already scheduled
-        g_stop_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(g_stop_timer,
-                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)STOP_DEBOUNCE_SECONDS * NSEC_PER_SEC),
-                                  DISPATCH_TIME_FOREVER, (uint64_t)(0.5 * NSEC_PER_SEC));
-        dispatch_source_set_event_handler(g_stop_timer, ^{
-            cancel_stop_timer();
-            stop_pipeline();
-        });
-        dispatch_resume(g_stop_timer);
+    stop_stream();
+    uint64_t count = 0;
+    if ((notify_get_state(token, &count) || !count) && access(TRACE_MARKER, F_OK)) {
+        dispatch_source_set_timer(watchdog, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        retries = 0;
     }
 }
 
-static void on_term(int sig)
+static void demand_changed(void)
 {
-    (void)sig;
-    stop_pipeline();
-    _exit(0);
+    retries = 0;
+    dispatch_source_set_timer(watchdog, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                              NSEC_PER_SEC, 20 * NSEC_PER_MSEC);
+    reconcile();
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    signal(SIGTERM, on_term);
-    signal(SIGINT, on_term);
-    signal(SIGPIPE, SIG_IGN);
-
-    logmsg("starting");
-    if (packetlogger_available()) {
-        ensure_hci_traces();
-        prewarm_packetlogger();
-    } else {
-        logmsg("PacketLogger not installed — leaving Bluetooth HCI debug traces unchanged");
+    if (argc == 2 && !strcmp(argv[1], "--device")) return microphone() ? 0 : 1;
+    if (geteuid() != 0 || srm_prepare_ring() != 0) {
+        perror("Cannot prepare Siri Remote Mic");
+        return 1;
     }
-
-    // Reap any child that dies on its own (e.g. PacketLogger quitting) so it can't linger as a
-    // zombie; if it was our live pipeline, drop our bookkeeping so the next demand edge restarts it.
-    dispatch_source_t sigchld = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGCHLD, 0,
-                                                       dispatch_get_main_queue());
-    dispatch_source_set_event_handler(sigchld, ^{
-        int status;
-        pid_t dead;
-        while ((dead = waitpid(-1, &status, WNOHANG)) > 0) {
-            if (dead == g_router)      { g_router = -1; }
-            if (dead == g_packetlogger){ g_packetlogger = -1; }
-            if (g_pipeline_up && g_router < 0 && g_packetlogger < 0) {
-                logmsg("pipeline processes exited unexpectedly");
-                g_pipeline_up = 0;
+    if (argc == 2 && !strcmp(argv[1], "--prepare")) return 0;
+    if (!end_diagnostics()) return 1;
+    if (argc == 2 && !strcmp(argv[1], "--restore")) return 0;
+    if (argc != 1 || access(LOGGER, X_OK) || access(ROUTER, X_OK)) return 1;
+    dispatch_queue_t queue = dispatch_get_main_queue();
+    watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_event_handler(watchdog, ^{ reconcile(); });
+    dispatch_resume(watchdog);
+    dispatch_source_t exited = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGCHLD, 0, queue);
+    dispatch_source_set_event_handler(exited, ^{
+        pid_t pid;
+        while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+            if (pid == router) router = -1;
+            if (pid == logger) logger = -1;
+            if (!stopping) {
+                os_log_error(OS_LOG_DEFAULT, "RemoteFlow Mic stream ended. Check the remote and Bluetooth capture authorization.");
+                stop_stream();
             }
         }
     });
-    signal(SIGCHLD, SIG_DFL);   // let the dispatch source observe; default disposition delivers it
-    dispatch_resume(sigchld);
-
-    int token = 0;
-    uint32_t rc = notify_register_dispatch(NOTIF_NAME, &token, dispatch_get_main_queue(), ^(int t) {
-        handle_demand(t);
-    });
-    if (rc != NOTIFY_STATUS_OK) {
-        logmsg("notify_register_dispatch(%s) failed: %u — cannot detect demand, exiting", NOTIF_NAME, rc);
-        return 1;
-    }
-
-    handle_demand(token);   // ground truth at startup (device may already be in use)
-    logmsg("watching demand on %s", NOTIF_NAME);
+    dispatch_resume(exited);
+    signal(SIGTERM, SIG_IGN);
+    dispatch_source_t term = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, queue);
+    dispatch_source_set_event_handler(term, ^{ stop_stream(); _exit(0); });
+    dispatch_resume(term);
+    if (notify_register_dispatch(NOTIFICATION, &token, queue, ^(int t) {
+        (void)t;
+        demand_changed();
+    }) != NOTIFY_STATUS_OK) return 1;
+    demand_changed();
     dispatch_main();
-    return 0;
 }

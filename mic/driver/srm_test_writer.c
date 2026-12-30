@@ -11,7 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "SiriRemoteMicShared.h"
+#include "SiriRemoteMicIPC.h"
 
 enum { kSampleRate = 48000, kChunkFrames = 480, kRunSeconds = 300 };
 static volatile sig_atomic_t gKeepRunning = 1;
@@ -24,24 +24,8 @@ static void stop_writer(int signal_number)
 
 int main(void)
 {
-    // Temporarily clear umask on first creation because macOS POSIX shm objects reject fchmod().
-    // Never unlink here: an already-running plug-in may have this exact kernel object mapped.
-    const mode_t previous_mask = umask(0);
-    int fd = shm_open(SRM_SHM_NAME, O_CREAT | O_RDWR, 0666);
-    umask(previous_mask);
-    if (fd < 0) { perror("shm_open"); return 1; }
-    struct stat info = {0};
-    if (fstat(fd, &info) != 0) { perror("fstat"); close(fd); return 1; }
-    if (info.st_size == 0)
-    {
-        if (ftruncate(fd, (off_t)sizeof(SRMSharedMemory)) != 0) { perror("ftruncate"); close(fd); return 1; }
-    }
-    else if (info.st_size < (off_t)sizeof(SRMSharedMemory))
-    {
-        fprintf(stderr, "unexpected shared-memory size: %lld\n", (long long)info.st_size);
-        close(fd);
-        return 1;
-    }
+    int fd = srm_open_writer_ring();
+    if (fd < 0) { perror("srm_open_writer_ring"); return 1; }
 
     SRMSharedMemory *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (shared == MAP_FAILED) { perror("mmap"); close(fd); return 1; }

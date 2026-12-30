@@ -22,11 +22,7 @@
 //    2. REMOTE GAP,     the router stops writing mid-session and later resumes while the
 //       NO BUILT-IN     built-in ring is ABSENT: the gap must be clean exact silence (case e)
 //                       and the remote must come back.
-//    3. BUILT-IN        the built-in producer runs throughout; the remote starts late, streams,
-//       FALLBACK        goes stale, and resumes: output must start on the built-in mic, hand
-//                       over to the fresh remote (a), fall back within ~kSRM_RemoteStaleFrames
-//                       of release (b), return on resume (c), and every transition must be
-//                       splice-free with idempotent re-reads (d).
+//    3. ISOLATION       even with an active legacy producer, only remote audio or silence may pass.
 //
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <dlfcn.h>
@@ -63,7 +59,7 @@ static uint64_t ns_to_ticks(uint64_t ns) { return ns * gTimebase.denom / gTimeba
 
 // ------------------------------------------------------------------ producers (stand-ins)
 typedef struct {
-    const char       *name;
+    char              name[32];
     float             lo, hi;
     SRMSharedMemory  *shm;
     pthread_t         thread;
@@ -78,11 +74,8 @@ typedef struct {
 // coreaudiod, supervisor daemon, producers). SRM_IPC_SUFFIX moves the loaded driver's shm
 // rings AND its consumers notification into this private namespace so the simulation never
 // wakes the real supervisor and nothing external ever touches these rings.
-#define kSimSuffix ".sim"
-static SimProducer gRemoteProducer  = { .name = SRM_SHM_NAME kSimSuffix,
-                                        .lo = 0.2f,  .hi = 0.7f  };
-static SimProducer gBuiltinProducer = { .name = SRM_BUILTIN_SHM_NAME kSimSuffix,
-                                        .lo = -0.7f, .hi = -0.2f };
+static SimProducer gRemoteProducer  = { .lo = 0.2f,  .hi = 0.7f  };
+static SimProducer gBuiltinProducer = { .lo = -0.7f, .hi = -0.2f };
 
 static void *producer_main(void *arg)
 {
@@ -115,7 +108,7 @@ static void *producer_main(void *arg)
 static int producer_open(SimProducer *p)
 {
     const mode_t previousMask = umask(0);
-    int fd = shm_open(p->name, O_CREAT | O_RDWR, 0666);
+    int fd = shm_open(p->name, O_CREAT | O_EXCL | O_RDWR, 0600);
     umask(previousMask);
     if (fd < 0) { perror("shm_open"); return -1; }
     struct stat info = {0};
@@ -265,16 +258,6 @@ static void check_all_silent(const char *phase, const char *label, const Float32
           lastAt, (double)x[lastAt]);
 }
 
-static size_t first_sample_with_sign(const Float32 *x, size_t fromFrame, size_t toFrame,
-                                     int wantPositive)
-{
-    for (size_t i = fromFrame; i < toFrame; ++i)
-    {
-        if (x[i] != 0.0f && (x[i] > 0.0f) == (wantPositive != 0)) { return i; }
-    }
-    return SIZE_MAX;
-}
-
 // ------------------------------------------------------------------------------ phase run
 typedef struct {
     const char *name;
@@ -417,10 +400,11 @@ int main(int argc, char **argv)
     mach_timebase_info(&gTimebase);
 
     // Private IPC namespace: must be set BEFORE the driver's Initialize reads it.
-    setenv("SRM_IPC_SUFFIX", kSimSuffix, 1);
-    // Clean slate; in particular the built-in ring must be ABSENT for phases 1-2 (case e).
-    shm_unlink(gRemoteProducer.name);
-    shm_unlink(gBuiltinProducer.name);
+    char suffix[16];
+    snprintf(suffix, sizeof(suffix), ".s%08x", arc4random());
+    if (setenv("SRM_IPC_SUFFIX", suffix, 1) != 0) { return 2; }
+    snprintf(gRemoteProducer.name, sizeof(gRemoteProducer.name), "%s%s", SRM_SHM_NAME, suffix);
+    snprintf(gBuiltinProducer.name, sizeof(gBuiltinProducer.name), "%s%s", SRM_BUILTIN_SHM_NAME, suffix);
 
     void *bundle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (bundle == NULL) { fprintf(stderr, "io sim: dlopen: %s\n", dlerror()); return 2; }
@@ -507,7 +491,7 @@ int main(int argc, char **argv)
         free(phase2.stream);
     }
 
-    // ---- phase 3: built-in fallback (cases a-d) ----
+    // ---- phase 3: a legacy producer must never reach the device ----
     // Built-in producer runs the whole phase; the remote is idle at session start, streams
     // from ~0.26 s, releases at ~1.00 s, and re-presses at ~2.01 s. 285 cycles ~ 3.04 s.
     atomic_store_explicit(&gRemoteProducer.writing, 0, memory_order_release);
@@ -520,29 +504,17 @@ int main(int argc, char **argv)
     if (run_phase(driver, &phase3) != 0) { return 2; }
     {
         const size_t total = (size_t)phase3.totalCycles * kCycleFrames;
-        const size_t releaseFrame = (size_t)phase3.remoteStopCycle * kCycleFrames;
         const StreamStats s = analyze_stream(phase3.stream, total);
-        const size_t fallbackAt =
-            first_sample_with_sign(phase3.stream, releaseFrame, total, 0);
         printf("io sim: phase3 served=%zu silent=%zu full-scale=%zu discontinuities=%zu "
                "idempotency: %u of %u differ\n",
                total - s.silent, s.silent, s.fullScale, s.discontinuities,
                phase3.idemMismatches, phase3.comparedWindows);
-        printf("io sim: phase3 release at frame %zu -> built-in fallback at frame %zu "
-               "(budget %zu)\n",
-               releaseFrame, fallbackAt,
-               releaseFrame + kSRM_RemoteStaleFrames + 4800);
-
-        check_sign_window("phase3", "built-in serves the session start", phase3.stream,
-                          4800, 11800, 0, 0.90);
+        check_all_silent("phase3", "legacy producer ignored at session start", phase3.stream,
+                         0, 11800);
         check_sign_window("phase3", "(a) fresh remote owns the device", phase3.stream,
                           21600, 45600, 1, 0.95);
-        CHECK(fallbackAt != SIZE_MAX &&
-              fallbackAt <= releaseFrame + kSRM_RemoteStaleFrames + 4800,
-              "(b) fallback engaged at frame %zu, budget was release(%zu) + stale(%u) + 4800",
-              fallbackAt, releaseFrame, kSRM_RemoteStaleFrames);
-        check_sign_window("phase3", "(b) built-in owns the release gap", phase3.stream,
-                          60200, 95700, 0, 0.95);
+        check_all_silent("phase3", "legacy producer ignored during release", phase3.stream,
+                         60200, 95700);
         check_sign_window("phase3", "(c) remote resumes and takes back", phase3.stream,
                           106000, total, 1, 0.95);
         CHECK(s.fullScale == 0, "phase3 (d): %zu full-scale samples", s.fullScale);
@@ -558,7 +530,7 @@ int main(int argc, char **argv)
 
     producer_finish(&gRemoteProducer);
     producer_finish(&gBuiltinProducer);
-    shm_unlink(gRemoteProducer.name);   // the private .sim namespace leaves nothing behind
+    shm_unlink(gRemoteProducer.name);
     shm_unlink(gBuiltinProducer.name);
 
     dlclose(bundle);

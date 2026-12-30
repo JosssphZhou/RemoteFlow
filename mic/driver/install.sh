@@ -1,4 +1,8 @@
 #!/bin/bash
+if [[ -e '/Library/Application Support/SiriRemoteMic/io.github.josssphzhou.RemoteFlow.Mic' ]]; then
+    echo "Manage this driver with RemoteFlow Mic.app. See mic/setup/README.md." >&2
+    exit 1
+fi
 # Install the "Siri Remote Mic" HAL plug-in. Persistent system component: it lives in
 # /Library/Audio/Plug-Ins/HAL and survives reboots until ./uninstall.sh removes it.
 # Restarting coreaudiod briefly interrupts all audio on the machine.
