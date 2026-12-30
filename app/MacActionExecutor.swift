@@ -16,28 +16,79 @@ final class MacActionExecutor: ActionExecutor {
     /// Summon the radial launcher. A closure rather than a reference, so the executor stays free of
     /// anything that owns a window.
     var onAppWheel: (() -> Void)?
+    /// Whether selecting an app from the wheel automatically moves the cursor into its window.
+    var wheelMoveCursorEnabled: Bool = true {
+        didSet {
+            if !wheelMoveCursorEnabled {
+                if Thread.isMainThread {
+                    wheelCursor.cancel()
+                } else {
+                    DispatchQueue.main.async { [weak self] in self?.wheelCursor.cancel() }
+                }
+            }
+        }
+    }
+    /// Invoked on main when a Wheel cursor follow begins, returning a thread-safe generation token
+    /// validated atomically before any delayed warp can execute, or `nil` if monitoring is unavailable.
+    var beginWheelCursorRequest: (() -> UInt64?)?
+    /// Invoked on main with the target window center (Quartz top-left coordinates) and request
+    /// generation once the app chosen from the wheel is active and its window frame is resolved.
+    var onWheelCursorTarget: ((CGPoint, UInt64?) -> Void)?
+    /// Wraps mapped mouse clicks (`click`, `rightclick`) so pending AX probes and delayed Wheel
+    /// cursor warps are invalidated and suppressed through completion of the click.
+    var runProtectedClick: ((() -> Void) -> Void)?
 
     private let media = MediaController()
     private let workflowExecutor: WorkflowIntentExecuting
     private let wheelFocus = WheelComposerFocus()
+    private let wheelCursor = WheelCursorFollower()
 
     init(workflowExecutor: WorkflowIntentExecuting) {
         self.workflowExecutor = workflowExecutor
     }
 
-    func cancelWheelFocus() { wheelFocus.cancel() }
+    func cancelWheelFocus() {
+        wheelFocus.cancel()
+        wheelCursor.cancel()
+    }
+
+    /// Cancels only pending Wheel cursor auto-move without interrupting background app activation
+    /// or composer focus for the chosen Wheel app.
+    func cancelWheelCursor() {
+        wheelCursor.cancel()
+    }
 
     func executeFromWheel(_ action: Action) {
         wheelFocus.cancel()
-        guard case .launch(let app?, let url) = action,
-              let location = ActionVisual.applicationURL(named: app),
-              let bundle = Bundle(url: location)?.bundleIdentifier,
-              bundle == "org.example.team" || bundle == "com.openai.codex" else {
+        wheelCursor.cancel()
+        guard case .launch(let app?, let url) = action else {
             execute(action, payload: nil)
             return
         }
-        wheelFocus.open(location, bundle: bundle)
-        if let url, let target = URL(string: url) { NSWorkspace.shared.open(target) }
+        let location = ActionVisual.applicationURL(named: app)
+        let bundle = location.flatMap { Bundle(url: $0)?.bundleIdentifier }
+
+        if let location, let bundle,
+           bundle == "org.example.team" || bundle == "com.openai.codex" {
+            wheelFocus.open(location, bundle: bundle)
+            if let url, let target = URL(string: url) { NSWorkspace.shared.open(target) }
+        } else {
+            execute(action, payload: nil)
+        }
+
+        if wheelMoveCursorEnabled {
+            let reqGen: UInt64?
+            if let beginRequest = beginWheelCursorRequest {
+                guard let token = beginRequest() else { return }
+                reqGen = token
+            } else {
+                reqGen = nil
+            }
+            wheelCursor.follow(appName: app, appURL: location, bundleID: bundle) { [weak self] point in
+                guard let self, self.wheelMoveCursorEnabled else { return }
+                self.onWheelCursorTarget?(point, reqGen)
+            }
+        }
     }
 
     func execute(_ action: Action, payload: EventPayload?) {
@@ -53,7 +104,11 @@ final class MacActionExecutor: ActionExecutor {
         case .media(let key):
             postMedia(key)
         case .mouse(let op):
-            Mouse.perform(op, payload: payload)
+            if (op == "click" || op == "rightclick"), let protect = runProtectedClick {
+                protect { Mouse.perform(op, payload: payload) }
+            } else {
+                Mouse.perform(op, payload: payload)
+            }
         case .launch(let app, let url):
             if let app = app {
                 if let location = ActionVisual.applicationURL(named: app) {
@@ -112,6 +167,192 @@ final class MacActionExecutor: ActionExecutor {
             NSLog("[siriRemote] unknown media key '\(key)'"); return
         }
         media.sendMediaKey(type)
+    }
+}
+
+/// Moves the pointer into the frontmost window of an app switched/opened via the App Wheel.
+/// Runs AX/CGWindow inspection off the main thread and cancels cleanly if the user switches again.
+private final class WheelCursorFollower {
+    private var token: UUID?
+    private var activationObserver: NSObjectProtocol?
+    private let queue = DispatchQueue(label: "com.remoteflow.wheelCursor", qos: .userInteractive)
+
+    deinit { cancel() }
+
+    func cancel() {
+        token = nil
+        if let observer = activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activationObserver = nil
+        }
+    }
+
+    func follow(appName: String, appURL: URL?, bundleID: String?,
+                onTarget: @escaping (CGPoint) -> Void) {
+        cancel()
+        let id = UUID()
+        token = id
+        let deadline = ProcessInfo.processInfo.systemUptime + 1.8
+        let targetName = appURL?.deletingPathExtension().lastPathComponent.lowercased()
+            ?? URL(fileURLWithPath: appName).deletingPathExtension().lastPathComponent.lowercased()
+
+        func matches(_ app: NSRunningApplication?) -> Bool {
+            guard let app else { return false }
+            if let bundleID {
+                return app.bundleIdentifier == bundleID
+            }
+            if let appURL {
+                return app.bundleURL?.standardizedFileURL == appURL.standardizedFileURL
+            }
+            if let loc = app.localizedName?.lowercased(), loc == targetName {
+                return true
+            }
+            return false
+        }
+
+        // Cancel immediately if the user activates a different application while we are resolving.
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let self, self.token == id else { return }
+            let activated = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if !matches(activated) { self.cancel() }
+        }
+
+        func poll() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.token == id else { return }
+                guard ProcessInfo.processInfo.systemUptime < deadline else { self.cancel(); return }
+                let front = NSWorkspace.shared.frontmostApplication
+                if matches(front), let pid = front?.processIdentifier {
+                    self.queue.async { [weak self] in
+                        let target = Self.frontmostWindowTarget(for: pid)
+                        DispatchQueue.main.async {
+                            guard let self, self.token == id else { return }
+                            guard ProcessInfo.processInfo.systemUptime < deadline,
+                                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                                self.cancel()
+                                return
+                            }
+                            if let target {
+                                self.cancel()
+                                rmDebug(String(format: "🎯 wheel cursor -> (%.0f, %.0f) in pid %d", target.x, target.y, pid))
+                                onTarget(target)
+                            } else {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { poll() }
+                            }
+                        }
+                    }
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { poll() }
+                }
+            }
+        }
+
+        // First check after a brief tick so NSWorkspace activation can settle.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
+    }
+
+    private static func activeDisplayRects() -> [CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+    }
+
+    private static func visibleTargetPoint(for rect: CGRect, displays: [CGRect]) -> CGPoint? {
+        guard rect.width >= 80, rect.height >= 60 else { return nil }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        if displays.isEmpty || displays.contains(where: { $0.contains(center) }) {
+            return center
+        }
+        // Partially off-screen window whose center falls outside every active display: aim at the
+        // center of its largest visible intersection so clamping never lands outside the window.
+        var bestRect: CGRect?
+        var bestArea: CGFloat = 0
+        for display in displays {
+            let intersection = rect.intersection(display)
+            guard !intersection.isNull, intersection.width >= 1, intersection.height >= 1 else { continue }
+            let area = intersection.width * intersection.height
+            if area > bestArea {
+                bestArea = area
+                bestRect = intersection
+            }
+        }
+        guard let visible = bestRect else { return nil }
+        return CGPoint(x: visible.midX, y: visible.midY)
+    }
+
+    private static func visibleWindowTarget(of win: AXUIElement, displays: [CGRect]) -> CGPoint? {
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           let minimized = minRef as? Bool, minimized {
+            return nil
+        }
+        var hidRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, "AXHidden" as CFString, &hidRef) == .success,
+           let hidden = hidRef as? Bool, hidden {
+            return nil
+        }
+        guard let rect = axRect(of: win) else { return nil }
+        return visibleTargetPoint(for: rect, displays: displays)
+    }
+
+    private static func frontmostWindowTarget(for pid: pid_t) -> CGPoint? {
+        let displays = activeDisplayRects()
+        let app = AXUIElementCreateApplication(pid)
+        for attr in [kAXFocusedWindowAttribute as CFString, kAXMainWindowAttribute as CFString] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, attr, &ref) == .success,
+               let raw = ref, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                let win = unsafeBitCast(raw, to: AXUIElement.self)
+                if let pt = visibleWindowTarget(of: win, displays: displays) {
+                    return pt
+                }
+            }
+        }
+        var listRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &listRef) == .success,
+           let wins = listRef as? [AXUIElement] {
+            for win in wins {
+                if let pt = visibleWindowTarget(of: win, displays: displays) {
+                    return pt
+                }
+            }
+        }
+        // Fallback: CGWindowList for apps whose AX window list is slow or minimal.
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                        kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in infoList {
+            guard (info[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (info[kCGWindowLayer as String] as? Int ?? -1) == 0,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dict),
+                  let pt = visibleTargetPoint(for: rect, displays: displays) else { continue }
+            return pt
+        }
+        return nil
+    }
+
+    private static func axRect(of element: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let pRaw = posRef, let sRaw = sizeRef,
+              CFGetTypeID(pRaw) == AXValueGetTypeID(), CFGetTypeID(sRaw) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        let pVal = unsafeBitCast(pRaw, to: AXValue.self)
+        let sVal = unsafeBitCast(sRaw, to: AXValue.self)
+        guard AXValueGetValue(pVal, .cgPoint, &pos), AXValueGetValue(sVal, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: pos, size: size)
     }
 }
 
@@ -698,12 +939,18 @@ enum Mouse {
             guard case let .delta(dx, dy)? = payload else { return }
             let cur = NSEvent.mouseLocation
             let to = CGPoint(x: cur.x + dx, y: cur.y - dy) // AppKit y-up → CG y-down
-            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
-                    mouseCursorPosition: to, mouseButton: .left)?.post(tap: .cghidEventTap)
+            if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                   mouseCursorPosition: to, mouseButton: .left) {
+                event.setIntegerValueField(.eventSourceUserData, value: CursorController.syntheticEventTag)
+                event.post(tap: .cghidEventTap)
+            }
         case "scroll":
             guard case let .delta(dx, dy)? = payload else { return }
-            CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                    wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0)?.post(tap: .cghidEventTap)
+            if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                   wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
+                event.setIntegerValueField(.eventSourceUserData, value: CursorController.syntheticEventTag)
+                event.post(tap: .cghidEventTap)
+            }
         default:
             NSLog("[siriRemote] unknown mouse op '\(op)'")
         }
@@ -713,10 +960,14 @@ enum Mouse {
         let pos = CGEvent(source: nil)?.location ?? .zero
         let down: CGEventType = button == .left ? .leftMouseDown : .rightMouseDown
         let up: CGEventType   = button == .left ? .leftMouseUp   : .rightMouseUp
-        CGEvent(mouseEventSource: nil, mouseType: down, mouseCursorPosition: pos, mouseButton: button)?
-            .post(tap: .cghidEventTap)
-        CGEvent(mouseEventSource: nil, mouseType: up, mouseCursorPosition: pos, mouseButton: button)?
-            .post(tap: .cghidEventTap)
+        if let downEvent = CGEvent(mouseEventSource: nil, mouseType: down, mouseCursorPosition: pos, mouseButton: button) {
+            downEvent.setIntegerValueField(.eventSourceUserData, value: CursorController.syntheticEventTag)
+            downEvent.post(tap: .cghidEventTap)
+        }
+        if let upEvent = CGEvent(mouseEventSource: nil, mouseType: up, mouseCursorPosition: pos, mouseButton: button) {
+            upEvent.setIntegerValueField(.eventSourceUserData, value: CursorController.syntheticEventTag)
+            upEvent.post(tap: .cghidEventTap)
+        }
     }
 }
 

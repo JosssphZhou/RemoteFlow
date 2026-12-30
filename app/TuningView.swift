@@ -261,6 +261,33 @@ struct TuningView: View {
         }
 
         Section {
+            Toggle(isOn: $model.tune.morphingPointerEnabled) {
+                rowLabel(tr("iPad-style morphing pointer"), "circle.dashed.inset.filled")
+            }
+            if model.tune.morphingPointerEnabled {
+                Toggle(isOn: $model.tune.hideCursorWhenMorphing) {
+                    rowLabel(tr("Hide macOS arrow while active"), "eye.slash")
+                }
+                slider(icon: "target", title: tr("Button stickiness"),
+                       value: Binding(
+                        get: { model.tune.pointerStickiness },
+                        set: { model.tune.pointerStickiness = $0 <= StickyPointerMagnet.minActiveStickiness ? 0 : $0 }
+                       ),
+                       range: 0.0...65.0,
+                       minIcon: "xmark.circle", maxIcon: "lock.fill",
+                       display: { $0 <= StickyPointerMagnet.minActiveStickiness ? rf("Off", "关闭") : String(format: "%.0f pt", $0) })
+            }
+            Toggle(isOn: $model.tune.wheelMoveCursor) {
+                rowLabel(tr("Move cursor to wheel app"), "arrow.up.right.square")
+            }
+        } header: {
+            Text(tr("Smart Pointer"))
+        } footer: {
+            Text(rf("The translucent dot snaps onto buttons, links, and controls and holds steady until you push past the breakaway distance. Moving your trackpad restores the macOS arrow immediately.", "半透明圆点会自动吸附并贴合按钮与控件，稳稳停留直到你主动推离。移动触控板会立即恢复系统箭头。"))
+        }
+        .animation(.easeInOut(duration: 0.2), value: model.tune.morphingPointerEnabled)
+
+        Section {
             slider(icon: "cursorarrow.motionlines", title: tr("Speed"),
                    value: $model.tune.cursorSpeed, range: 0.1...3.0,
                    minIcon: "tortoise.fill", maxIcon: "hare.fill",

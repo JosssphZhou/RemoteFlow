@@ -25,6 +25,10 @@ struct TuneSettings: Codable, Equatable {
     var spacesModeWindow: Double
     var findCursorEnabled: Bool
     var focusFollowsCursor: Bool
+    var morphingPointerEnabled: Bool
+    var hideCursorWhenMorphing: Bool
+    var pointerStickiness: Double
+    var wheelMoveCursor: Bool
     var circularEnabled: Bool
     var circularMinRadius: Double
     var circularStartThreshold: Double
@@ -44,6 +48,8 @@ struct TuneSettings: Codable, Equatable {
         holdThreshold: 0.5, holdThreshold2: 1.0, holdThreshold3: 1.6, holdCancelGrace: 1.0,
         doubleTapWindow: 0.3, spacesModeWindow: 5.0, findCursorEnabled: true,
         focusFollowsCursor: false,
+        morphingPointerEnabled: true, hideCursorWhenMorphing: true,
+        pointerStickiness: 28.0, wheelMoveCursor: true,
         circularEnabled: true,
         circularMinRadius: 0.35, circularStartThreshold: 0.35, circularPixelsPerRadian: 75,
         circularScrollEase: 0.3, circularInvert: false,
@@ -69,6 +75,10 @@ struct TuneSettings: Codable, Equatable {
         spacesModeWindow = s.spacesModeWindow
         findCursorEnabled = s.findCursorEnabled
         focusFollowsCursor = s.focusFollowsCursor
+        morphingPointerEnabled = s.morphingPointerEnabled
+        hideCursorWhenMorphing = s.hideCursorWhenMorphing
+        pointerStickiness = s.pointerStickiness
+        wheelMoveCursor = s.wheelMoveCursor
         circularEnabled = s.circularScroll.enabled
         circularMinRadius = s.circularScroll.minRadius
         circularStartThreshold = s.circularScroll.startThreshold
@@ -88,6 +98,8 @@ struct TuneSettings: Codable, Equatable {
          holdCancelGrace: Double,
          doubleTapWindow: Double,
          spacesModeWindow: Double, findCursorEnabled: Bool, focusFollowsCursor: Bool,
+         morphingPointerEnabled: Bool = true, hideCursorWhenMorphing: Bool = true,
+         pointerStickiness: Double = 28.0, wheelMoveCursor: Bool = true,
          circularEnabled: Bool,
          circularMinRadius: Double, circularStartThreshold: Double, circularPixelsPerRadian: Double,
          circularScrollEase: Double, circularInvert: Bool,
@@ -110,6 +122,10 @@ struct TuneSettings: Codable, Equatable {
         self.spacesModeWindow = spacesModeWindow
         self.findCursorEnabled = findCursorEnabled
         self.focusFollowsCursor = focusFollowsCursor
+        self.morphingPointerEnabled = morphingPointerEnabled
+        self.hideCursorWhenMorphing = hideCursorWhenMorphing
+        self.pointerStickiness = pointerStickiness
+        self.wheelMoveCursor = wheelMoveCursor
         self.circularEnabled = circularEnabled
         self.circularMinRadius = circularMinRadius
         self.circularStartThreshold = circularStartThreshold
@@ -172,6 +188,10 @@ struct TuneSettings: Codable, Equatable {
         pressMoveMax = d.pressMoveMax
         findCursorEnabled = d.findCursorEnabled
         focusFollowsCursor = d.focusFollowsCursor
+        morphingPointerEnabled = d.morphingPointerEnabled
+        hideCursorWhenMorphing = d.hideCursorWhenMorphing
+        pointerStickiness = d.pointerStickiness
+        wheelMoveCursor = d.wheelMoveCursor
     }
 
     mutating func resetScroll() {
@@ -209,6 +229,10 @@ struct TuneSettings: Codable, Equatable {
         if spacesModeWindow != baseline.spacesModeWindow { s.spacesModeWindow = spacesModeWindow }
         if findCursorEnabled != baseline.findCursorEnabled { s.findCursorEnabled = findCursorEnabled }
         if focusFollowsCursor != baseline.focusFollowsCursor { s.focusFollowsCursor = focusFollowsCursor }
+        if morphingPointerEnabled != baseline.morphingPointerEnabled { s.morphingPointerEnabled = morphingPointerEnabled }
+        if hideCursorWhenMorphing != baseline.hideCursorWhenMorphing { s.hideCursorWhenMorphing = hideCursorWhenMorphing }
+        if pointerStickiness != baseline.pointerStickiness { s.pointerStickiness = pointerStickiness }
+        if wheelMoveCursor != baseline.wheelMoveCursor { s.wheelMoveCursor = wheelMoveCursor }
         if circularEnabled != baseline.circularEnabled { s.circularScroll.enabled = circularEnabled }
         if circularMinRadius != baseline.circularMinRadius { s.circularScroll.minRadius = circularMinRadius }
         if circularStartThreshold != baseline.circularStartThreshold { s.circularScroll.startThreshold = circularStartThreshold }

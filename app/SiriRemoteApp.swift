@@ -20,6 +20,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var mediaKeyInterceptor: MediaKeyInterceptor?
     private var touchHandler: TouchHandler?
     private var cursorHighlighter: CursorHighlighter?
+    private var morphingPointer: MorphingPointerController?
+    private var actionExecutor: MacActionExecutor?
     private var layerHUD: LayerHUD?
     private var appWheel: AppWheelController?
     private var dragIndicator: DragIndicator?
@@ -355,6 +357,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // The wheel toggle is an ordinary Action, dispatched through the existing executor.
         let actionExecutor = MacActionExecutor(workflowExecutor: workflowExecutor)
+        self.actionExecutor = actionExecutor
         let engineController = Controller(
             engine: MappingEngine(config: config),
             executor: actionExecutor
@@ -428,7 +431,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let dragBadge = DragIndicator()
         dragIndicator = dragBadge
-        remoteInputHandler?.onStickyDrag = { on in on ? dragBadge.show() : dragBadge.hide() }
+        remoteInputHandler?.onStickyDrag = { [weak actionExecutor] on in
+            if on { actionExecutor?.cancelWheelCursor() }
+            on ? dragBadge.show() : dragBadge.hide()
+        }
 
         // `--touch-monitor`: open the live view alongside normal operation, so the remote keeps
         // working while its raw data is on screen. Read-only; it only observes.
@@ -461,6 +467,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         cursorHighlighter = CursorHighlighter()
+        let morphing = MorphingPointerController(cursorController: cursorController)
+        morphingPointer = morphing
+        touchHandler?.morphingPointer = morphing
+        remoteInputHandler?.morphingPointer = morphing
+        morphing.onCancelPendingWheel = { [weak actionExecutor] in
+            actionExecutor?.cancelWheelCursor()
+        }
+        actionExecutor.runProtectedClick = { [weak morphing] perform in
+            morphing?.beginTapClick()
+            defer { morphing?.endTapClick() }
+            perform()
+        }
+        actionExecutor.beginWheelCursorRequest = { [weak morphing] in
+            morphing?.beginWheelWarpRequest()
+        }
+        actionExecutor.onWheelCursorTarget = { [weak cursorController, weak morphing, weak self] point, reqGen in
+            guard cursorController?.isDragging != true else { return }
+            if let morphing {
+                guard morphing.warpAndSummon(at: point, requestGeneration: reqGen) != nil else { return }
+                if !morphing.enabled && self?.findCursorEnabled == true {
+                    self?.cursorHighlighter?.flash()
+                }
+            } else {
+                guard cursorController?.moveCursorTo(point) != nil else { return }
+                if self?.findCursorEnabled == true {
+                    self?.cursorHighlighter?.flash()
+                }
+            }
+        }
         touchHandler?.onShake = { [weak self] in
             guard let self = self, self.findCursorEnabled else { return }
             self.cursorHighlighter?.flash()
@@ -469,17 +504,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Focus-follows-cursor, restricted to fullscreen windows. Created before applyTune so the
         // config's value is what switches it on — it starts disabled and never self-enables.
         focusFollower = FocusFollowsCursor()
-        applyTune(model.tune)   // touchHandler + remoteInputHandler now exist — push the tuning
+        applyTune(model.tune)   // touchHandler + remoteInputHandler + morphingPointer now exist
+        morphing.start()
         remoteInputHandler?.onButtonActivity = { [weak self] in
             self?.touchHandler?.tryReconnectTrackpad()
         }
         
         // Start remote detection
-        remoteDetector = RemoteDetector { [weak self] device in
+        remoteDetector = RemoteDetector { [weak self, weak actionExecutor] device in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 let connected = (device != nil)
                 self.remoteInputHandler?.setRemoteDevice(device)
+                if !connected {
+                    actionExecutor?.cancelWheelCursor()
+                    self.morphingPointer?.resetAndDismiss()
+                }
                 self.menuBarManager.updateConnectionStatus(connected: connected)
                 self.settingsModel?.connected = connected
 
@@ -570,6 +610,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         remoteInputHandler?.spacesModeWindow = t.spacesModeWindow
         findCursorEnabled = t.findCursorEnabled
         focusFollower?.enabled = t.focusFollowsCursor
+        morphingPointer?.enabled = t.morphingPointerEnabled
+        morphingPointer?.hideSystemCursor = t.hideCursorWhenMorphing
+        morphingPointer?.stickiness = t.pointerStickiness
+        actionExecutor?.wheelMoveCursorEnabled = t.wheelMoveCursor
     }
 
     private func applyReloadedConfig(_ reloaded: Config, retryFailedTune: Bool = true) {
@@ -751,6 +795,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             remoteInputHandler?.setDirectPushToTalk(false)
         }
         touchHandler?.stop()
+        morphingPointer?.stop()
         remoteDetector?.stopDetection()
         mediaKeyInterceptor?.stop()
         RCDControl.restore()
