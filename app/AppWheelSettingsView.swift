@@ -98,7 +98,7 @@ struct AppWheelSettingsView: View {
         ZStack {
             Circle().fill(Color(hex: 0x16171B))
                 .overlay(Circle().strokeBorder(Color(hex: 0x606773), lineWidth: 1))
-            Circle().fill(Color(hex: 0x252830)).frame(width: 116, height: 116)
+            WheelCenter(diameter: 116)
             if !items.isEmpty {
                 let choice = preview.highlighted ?? 0
                 Text(items.indices.contains(choice) ? items[choice].name : items[0].name)

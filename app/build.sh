@@ -99,6 +99,7 @@ clang -c -O2 -Wall -Wextra -Werror \
 
 # Build
 swiftc \
+    -O \
     -sdk "$SDK_PATH" \
     -target "$TARGET" \
     -o RemoteFlow \

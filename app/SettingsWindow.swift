@@ -47,7 +47,6 @@ final class SettingsWindowController {
 
             window = win
         }
-        model.device.start()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }

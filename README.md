@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-Wheel-EN.mp4">
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-Wheel-EN.mp4">
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/remoteflow-still.webp">
       <img src="docs/images/remoteflow-hero.webp" width="100%" alt="RemoteFlow demo. Choose Notes, GitHub or Select All on the wheel, then map Play/Pause to ⌘A.">
@@ -10,7 +10,7 @@
 <h3 align="center">Control your Mac with your Apple TV Remote.</h3>
 
 <p align="center">
-  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-0.1.0-beta.1-arm64.zip"><img src="docs/images/download-mac.svg" width="216" height="46" alt="Download RemoteFlow for Mac (Apple silicon, ZIP)"></a><br>
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip"><img src="docs/images/download-mac.svg" width="216" height="46" alt="Download RemoteFlow for Mac (Apple silicon, ZIP)"></a><br>
   <sub>Apple silicon | macOS 13+ | USB-C Siri Remote (3rd generation, A2854)</sub><br>
   <sub>Developer ID signed. This beta is unnotarized and macOS may block it. <a href="#build-from-source">Build from source</a></sub>
 </p>
@@ -18,7 +18,7 @@
 <!-- badges:start -->
 <p align="center">
   <a href="https://github.com/JosssphZhou/RemoteFlow/stargazers"><img src="https://img.shields.io/github/stars/JosssphZhou/RemoteFlow" alt="GitHub stars"></a>
-  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/RemoteFlow-0.1.0%20Beta%201-blue" alt="RemoteFlow 0.1.0 Beta 1"></a>
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/RemoteFlow-0.1.0%20Beta%202-blue" alt="RemoteFlow 0.1.0 Beta 2"></a>
   <a href="https://github.com/JosssphZhou/RemoteFlow/actions/workflows/ci.yml"><img src="https://github.com/JosssphZhou/RemoteFlow/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
 </p>
@@ -26,7 +26,7 @@
 
 <p align="center">
   English | <a href="README.zh-CN.md">简体中文</a><br>
-  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-Wheel-EN.mp4">English film (12 s, MP4 with sound)</a> | <a href="https://github.com/JosssphZhou/RemoteFlow/releases/tag/v0.1.0-beta.1">Release notes</a>
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-Wheel-EN.mp4">English film (12 s, MP4 with sound)</a> | <a href="https://github.com/JosssphZhou/RemoteFlow/releases/tag/v0.1.0-beta.2">Release notes</a>
 </p>
 
 ## What RemoteFlow is
@@ -52,8 +52,8 @@ The wheel in [codex-siri-remote](https://github.com/luobosibing2/codex-siri-remo
 ### Pair and install
 
 1. Quit other remote utilities. Open **System Settings → Bluetooth** on your Mac. Hold **Back + Volume Up** on the remote near the Mac, then select it in Bluetooth.
-2. Unzip the [Mac download](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-0.1.0-beta.1-arm64.zip), drag **RemoteFlow.app** into **Applications** and open it. Look for the remote in the menu bar. If macOS blocks the app, keep security protections on and [build locally](#build-from-source).
-3. In **Privacy & Security**, allow **Accessibility** for keyboard and pointer actions and **Input Monitoring** for remote input. Restart RemoteFlow if prompted.
+2. Unzip the [Mac download](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip), drag **RemoteFlow.app** into **Applications** and open it. Look for the remote in the menu bar. If macOS blocks the app, keep security protections on and [build locally](#build-from-source).
+3. In **Privacy & Security**, allow **Accessibility** for keyboard and pointer actions and **Input Monitoring** for remote input. If your Mac lists control permissions under system and app protection overrides, select RemoteFlow there. Restart RemoteFlow if prompted.
 4. Choose the recommended layout, start blank or copy a HyperVibe profile. The original stays untouched. Only import profiles you trust. Shell and AppleScript actions can run commands on your Mac.
 
 ### Try the setup in the film
@@ -93,7 +93,7 @@ HYPERVIBE_VERSION=0.1.0 HYPERVIBE_SIGN_MODE=adhoc ./create_app_bundle.sh
 open RemoteFlow.app
 ```
 
-Local builds use ad hoc signing. RemoteFlow uses private macOS frameworks, so updates can affect compatibility. Physical remote testing for this beta is still pending. The installers in the [upstream guide](UPSTREAM.md) are for earlier projects.
+Local builds use ad hoc signing. RemoteFlow uses private macOS frameworks, so updates can affect compatibility. We tested pointer movement with a physical Siri Remote on a Mac Studio. The installers in the [upstream guide](UPSTREAM.md) are for earlier projects.
 
 ## Community
 

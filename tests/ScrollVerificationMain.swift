@@ -79,11 +79,57 @@ private func assertGesture(_ stream: [CGEvent], horizontal: Bool, label: String)
 @main
 private struct ScrollVerificationMain {
     static func main() {
+        verifyPointerSpeed()
         verifyCircularLifecycle()
         verifyFractionalMovementAndStop()
         verifyNonCircularOutput()
         print(failures == 0 ? "PASS: scroll output verification" : "FAIL: \(failures) scroll assertions")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func verifyPointerSpeed() {
+        final class Pointer: CursorController {
+            var moves: [CGFloat] = []
+            override func moveCursor(deltaX: CGFloat, deltaY: CGFloat) { moves.append(deltaX) }
+        }
+        let pointer = Pointer()
+        let touch = TouchHandler(cursorController: pointer)
+        touch.cursorSpeed = 0.8
+        func sample(_ x: Double, _ tick: Int) {
+            var t = MTTouch()
+            t.state = MTTouchStateTouching
+            t.normalizedVector.position.x = Float(x)
+            t.normalizedVector.position.y = 0.5
+            touch.handleTouches(touches: &t, count: 1, timestamp: 1 + Double(tick) / 69)
+        }
+        func stroke(_ intervals: [Int]) -> CGFloat {
+            pointer.moves = []
+            var tick = 0
+            sample(0.35, tick)
+            for interval in intervals {
+                tick += interval
+                sample(0.35 + 0.015 * Double(tick), tick)
+            }
+            lift(touch)
+            expect(pointer.moves.count == intervals.count, "each moving sample should update the pointer immediately")
+            return pointer.moves.reduce(0, +)
+        }
+        let regular = stroke(Array(repeating: 1, count: 12))
+        let sparse = stroke([3, 3, 3, 3])
+        let mixed = stroke([1, 2, 1, 3, 2, 3])
+        print("Pointer travel (points): 69 Hz \(regular), 23 Hz \(sparse), mixed \(mixed)")
+        expect(abs(regular - 36.64) < 0.05, "preserve HyperVibe movement at the normal report rate")
+        expect(abs(sparse - regular) < 0.01 && abs(mixed - regular) < 0.01,
+               "a steady stroke must keep its acceleration when reports are skipped")
+        pointer.moves = []
+        sample(0.5, 0)
+        sample(0.503, 1)
+        sample(0.501, 2)
+        expect(pointer.moves.isEmpty, "a new contact must ignore resting finger jitter")
+        sample(0.51, 3)
+        expect(abs((pointer.moves.first ?? 0) - 1.6) < 0.001, "deadzone retains elapsed time and distance together")
+        sample(0.49, 4)
+        expect(pointer.moves.count == 2 && pointer.moves.last! < 0, "a change in direction must not coast")
     }
 
     static func verifyCircularLifecycle() {

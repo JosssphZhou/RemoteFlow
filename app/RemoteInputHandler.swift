@@ -592,8 +592,10 @@ class RemoteInputHandler {
     private var capturedButtons = Set<String>()
     func handleButtonInput(usagePage: UInt32, usage: UInt32, value intValue: Int) {
         let identified = identifyButton(page: usagePage, usage: usage)
-        rmDebug(String(format: "🎮 HID event: page=0x%X usage=0x%X value=%d → %@",
-                       usagePage, usage, intValue, identified ?? "<unmapped>"))
+        if dumpReports || dumpPress {
+            rmDebug(String(format: "🎮 HID event: page=0x%X usage=0x%X value=%d → %@",
+                           usagePage, usage, intValue, identified ?? "<unmapped>"))
+        }
         guard let buttonName = identified else { return }
 
         onButtonActivity?()
@@ -765,7 +767,7 @@ class RemoteInputHandler {
         // Workflow actions consume a complete physical press/release pair. On release, emit
         // `.ended` first (so held effects such as Fn are lifted), then `.tapped` (so tap-only
         // intents fire exactly once). The executor ignores phases that do not apply to an intent.
-        if !pressed, workflowInputRouter.end(
+        if !pressed, workflowInputRouter.isOpen(button: buttonName), workflowInputRouter.end(
             button: buttonName,
             context: frontmostAppContext()
         ) {
@@ -1712,7 +1714,9 @@ class RemoteInputHandler {
     private func endPressScopedWork(_ buttonName: String) {
         stopKeyRepeat(buttonName)
 
-        _ = workflowInputRouter.cancel(button: buttonName, context: frontmostAppContext())
+        if workflowInputRouter.isOpen(button: buttonName) {
+            workflowInputRouter.cancel(button: buttonName, context: frontmostAppContext())
+        }
 
         // An open push-to-talk pair holds a toggle hotkey "on" between its edges the way a held
         // repeat key holds a key down — and like the key-up inside `stopKeyRepeat` above, the

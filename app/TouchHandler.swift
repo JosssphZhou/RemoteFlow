@@ -72,7 +72,8 @@ class TouchHandler {
     
     var scrollScale: CGFloat = 150.0
     
-    private var lastTouchPosition: CGPoint?
+    // When a tiny movement stays inside the deadzone, retain its distance and time together.
+    private var touchAnchor: (position: CGPoint, timestamp: Double)?
     private var lastTouchCount = 0
     // Both are protected by touchStateLock, shared with the main-thread wheel callback.
     private var appWheelOpen = false
@@ -90,7 +91,7 @@ class TouchHandler {
     /// Velocity-based pointer acceleration (config: settings.accel*). A gain layered on top of
     /// cursorSpeed: below `accelLowSpeed` (slow, deliberate motion) the multiplier is `accelMin`
     /// for precision; above `accelHighSpeed` (a quick flick) it caps at `accelMax` for reach;
-    /// smoothstep in between. Thresholds are in the SAME normalized units as the per-frame delta
+    /// smoothstep in between. Thresholds are in the same normalized units as a nominal frame delta
     /// magnitude (hypot(dx,dy)); the jitter deadzone is ~0.006, so the defaults sit between a slow
     /// deliberate drag (~0.008) and a quick flick (~0.06), with the multiplier ≈1.0 at typical
     /// medium move speed (~0.025) so mid-speed feel matches the old linear behavior.
@@ -250,11 +251,18 @@ class TouchHandler {
         stopDevice()
     }
     
-    /// Call when HID button activity is detected (e.g. after remote wake). Re-scans MT devices
-    /// only when we don't have a device, so we can reattach if it reappeared. If we already
-    /// have a working device, do nothing — restarting on every button press would break the trackpad.
+    /// A key after a long pause can mean the remote just woke. Give the pad a
+    /// chance to report before rebinding it, so a live contact is never interrupted.
     func tryReconnectTrackpad() {
-        guard device == nil else { return }
+        if device != nil {
+            guard timeSinceLastTouch > touchStarvationThreshold else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.device != nil,
+                      self.timeSinceLastTouch > self.touchStarvationThreshold else { return }
+                self.findAndStartDevice()
+            }
+            return
+        }
         let doScan = { [weak self] in
             guard self?.device == nil else { return }
             self?.findAndStartDevice()
@@ -314,9 +322,10 @@ class TouchHandler {
     private func findAndStartDevice() {
         guard let cfArray = MTDeviceCreateList()?.takeRetainedValue() else { return }
         let deviceList = cfArray as [MTDevice]
-        rmDebug("📱 MTDeviceCreateList: \(deviceList.count) device(s)")
-        for (i, dev) in deviceList.enumerated() {
-            rmDebug("📱   [\(i)] \(describe(dev))")
+        if dumpTouches {
+            for (i, dev) in deviceList.enumerated() {
+                rmDebug("📱   [\(i)] \(describe(dev))")
+            }
         }
         // Attach to the remote specifically (small surface), never a trackpad.
         if let remote = deviceList.first(where: { !MTDeviceIsBuiltIn($0) && isRemoteSurface($0) }) {
@@ -325,8 +334,10 @@ class TouchHandler {
             return
         }
         // No remote-sized device present: do not hijack a trackpad; wait for the remote to appear.
-        rmDebug("📱 no remote-sized multitouch device found; not attaching")
-        if device != nil { stopDevice() }
+        if device != nil {
+            rmDebug("📱 remote touch surface disconnected")
+            stopDevice()
+        }
     }
     
     private func startDevice(_ dev: MTDevice) {
@@ -335,9 +346,10 @@ class TouchHandler {
         
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         MTRegisterContactFrameCallbackWithRefcon(dev, touchCallback, refcon)
-        MTDeviceStart(dev, 0)
-        // Reset so we don't immediately re-enter starvation and restart every 2s when no touches yet.
+        touchStateLock.lock()
         lastTouchTime = mach_absolute_time()
+        touchStateLock.unlock()
+        MTDeviceStart(dev, 0)
         print("📱 Trackpad device connected and started")
     }
     
@@ -355,7 +367,7 @@ class TouchHandler {
         circularActive = false
         circularEligible = false
         didScroll = false
-        lastTouchPosition = nil
+        touchAnchor = nil
         lastTouchCount = 0
         hadMultipleFingersInSession = false
         wheelOwnsContact = false
@@ -372,27 +384,19 @@ class TouchHandler {
         }
     }
     
-    private func checkAndReconnect() {
-        let timeSinceLastTouch = lastTouchTime == 0 ? 0 : Self.machDeltaToSeconds(from: lastTouchTime)
-
-        guard let cfArray = MTDeviceCreateList()?.takeRetainedValue() else { return }
-        let deviceCount = CFArrayGetCount(cfArray)
-
-        // Restart if we have a device ref but the driver stopped (e.g. after remote sleep).
-        if let dev = device, !MTDeviceIsRunning(dev) {
-            findAndStartDevice()
-            return
-        }
-        // Restart if we have a device but no touch events for a while (remote slept; no "remote wake" API).
-        if device != nil && timeSinceLastTouch > touchStarvationThreshold {
-            findAndStartDevice()
-            return
-        }
-        if device == nil || (timeSinceLastTouch > idleTimeout && deviceCount > 1) {
-            findAndStartDevice()
-        }
+    private var timeSinceLastTouch: TimeInterval {
+        touchStateLock.lock()
+        defer { touchStateLock.unlock() }
+        return Self.machDeltaToSeconds(from: lastTouchTime)
     }
-    
+
+    private func checkAndReconnect() {
+        // The driver can stay marked running after sleep. Keep a slow recovery
+        // fallback for touch-only use, without enumerating devices on every tick.
+        if let device, MTDeviceIsRunning(device), timeSinceLastTouch < idleTimeout { return }
+        findAndStartDevice()
+    }
+
     /// `--dump-touches`: log every MTTouch field, to find out which the remote actually populates.
     /// We only ever read `normalizedVector.position` and `zTotal`; the struct carries more.
     /// Set to observe raw touch frames (the touch-monitor window). Called on the MAIN thread.
@@ -460,13 +464,13 @@ class TouchHandler {
             }
         }
         lastTouchTime = mach_absolute_time()
-        countFrame(timestamp: timestamp)
+        if dumpTouches || dumpPress || dumpZ { countFrame(timestamp: timestamp) }
 
         guard count > 0, let touchPtr = touches else {
             // Touch ended
             handleTouchEnd()
             wheelOwnsContact = false
-            lastTouchPosition = nil
+            touchAnchor = nil
             lastTouchCount = 0
             return
         }
@@ -492,7 +496,7 @@ class TouchHandler {
         guard activeTouchCount > 0 else {
             handleTouchEnd()
             wheelOwnsContact = false
-            lastTouchPosition = nil
+            touchAnchor = nil
             lastTouchCount = 0
             return
         }
@@ -501,13 +505,13 @@ class TouchHandler {
         // active contacts releases it; guards must still observe those all-up frames above.
         if appWheelOpen { wheelOwnsContact = true }
         if wheelOwnsContact && !appWheelOpen {
-            lastTouchPosition = nil
+            touchAnchor = nil
             lastTouchCount = activeTouchCount
             return
         }
 
         if appWheelOpen {
-            lastTouchPosition = nil
+            touchAnchor = nil
             lastTouchCount = activeTouchCount
             // Never average multiple fingers into a direction or feed wheel contacts to gestures.
             if activeTouchCount == 1 {
@@ -527,7 +531,7 @@ class TouchHandler {
         // The Power button is right beside the glass, so pressing it nearly always brushes the
         // trackpad. Inside the guard that brush must not move the cursor, tap, swipe, or restore
         // the brightness the press just dimmed. Frames are still counted above (wake/rate tracking
-        // stays accurate); only the gesture handling is skipped. Dropping `lastTouchPosition` makes
+        // stays accurate); only the gesture handling is skipped. Dropping `touchAnchor` makes
         // whatever the finger is doing when the guard expires start as a fresh, clean touch instead
         // of jumping the cursor by the distance it drifted while suppressed.
         // Two separate guards, both of which mute the trackpad but for different reasons:
@@ -539,7 +543,7 @@ class TouchHandler {
             endCircularScrollGestureIfNeeded()
             circularActive = false
             circularEligible = false
-            lastTouchPosition = nil
+            touchAnchor = nil
             lastTouchCount = activeTouchCount
             return
         }
@@ -555,7 +559,7 @@ class TouchHandler {
         let currentPos = CGPoint(x: CGFloat(avgX), y: CGFloat(avgY))
         
         // Handle touch start
-        if lastTouchPosition == nil {
+        guard let previous = touchAnchor else {
             endCircularScrollGestureIfNeeded()
             hadMultipleFingersInSession = false
             circularActive = false
@@ -573,14 +577,14 @@ class TouchHandler {
             sessionMaxFingers = activeTouchCount
             touchStartTime = mach_absolute_time()
             touchStartPosition = currentPos
-            lastTouchPosition = currentPos
+            touchAnchor = (currentPos, timestamp)
             lastTouchCount = activeTouchCount
             return
         }
         
         // Calculate delta
-        let deltaX = currentPos.x - (lastTouchPosition?.x ?? currentPos.x)
-        let deltaY = currentPos.y - (lastTouchPosition?.y ?? currentPos.y)
+        let deltaX = currentPos.x - previous.position.x
+        let deltaY = currentPos.y - previous.position.y
 
         if activeTouchCount > 1 && circularActive {
             endCircularScrollGestureIfNeeded()
@@ -619,7 +623,7 @@ class TouchHandler {
                     let step = (target - scrollEmitted) * circularConfig.scrollEase
                     scrollEmitted += step
                     emitCircularScroll(pixels: step)
-                    lastTouchPosition = currentPos
+                    touchAnchor = (currentPos, timestamp)
                     lastTouchCount = activeTouchCount
                     return
                 }
@@ -655,7 +659,7 @@ class TouchHandler {
             let frozenByClick = cursorController.isClickActive && !cursorController.isDragging
             if frozenByClick || (pressFreezeFrames > 0 && fingerStill) {
                 if pressFreezeFrames > 0 { pressFreezeFrames -= 1 }
-                lastTouchPosition = currentPos
+                touchAnchor = (currentPos, timestamp)
                 lastTouchCount = activeTouchCount
                 return
             }
@@ -669,17 +673,13 @@ class TouchHandler {
             }
             // Shake-to-locate: fed the post-deadzone, pre-accel horizontal delta of a real move.
             detectShake(dx: deltaX, timestamp: timestamp)
-            moveCursor(deltaX: deltaX, deltaY: deltaY)
-            lastTouchPosition = currentPos
+            moveCursor(deltaX: deltaX, deltaY: deltaY, elapsed: timestamp - previous.timestamp)
         } else if activeTouchCount == 2 && lastTouchCount == 2 {
             // Two fingers: always scroll regardless of mode
             performScroll(deltaX: deltaX, deltaY: deltaY)
             if hypot(deltaX, deltaY) > 0.004 { didScroll = true }
-            lastTouchPosition = currentPos
-        } else {
-            lastTouchPosition = currentPos
         }
-        
+        touchAnchor = (currentPos, timestamp)
         lastTouchCount = activeTouchCount
     }
     
@@ -703,11 +703,11 @@ class TouchHandler {
         circularActive = false
         circularEligible = false
         didScroll = false
-        lastTouchPosition = nil
+        touchAnchor = nil
     }
 
     private func handleTouchEnd() {
-        guard lastTouchPosition != nil, !appWheelOpen, !wheelOwnsContact else { return }
+        guard let last = touchAnchor?.position, !appWheelOpen, !wheelOwnsContact else { return }
 
         // Hard rule: if this touch scrolled (circular ring or two-finger), it is ONLY a scroll —
         // never also a swipe or tap. Scroll and swipe are mutually exclusive within one touch.
@@ -726,8 +726,8 @@ class TouchHandler {
             return
         }
         let duration = Self.machDeltaToSeconds(from: touchStartTime)
-        let dx = (lastTouchPosition?.x ?? 0) - touchStartPosition.x
-        let dy = (lastTouchPosition?.y ?? 0) - touchStartPosition.y
+        let dx = last.x - touchStartPosition.x
+        let dy = last.y - touchStartPosition.y
         let movement = hypot(dx, dy)
 
         // Two fingers that did NOT scroll → a quick still two-finger tap (right-click by default).
@@ -768,12 +768,12 @@ class TouchHandler {
         return t * t * (3 - 2 * t)
     }
 
-    private func moveCursor(deltaX: CGFloat, deltaY: CGFloat) {
-        // Velocity-based acceleration: slow finger motion → precise (accelMin), fast → reach
-        // (accelMax), smooth between. v is the per-frame delta magnitude (same normalized units
-        // as the deadzone). This is the ONLY place the delta is scaled (CursorController no longer
-        // double-scales), so the accel curve fully controls the feel.
-        let v = hypot(deltaX, deltaY)
+    private func moveCursor(deltaX: CGFloat, deltaY: CGFloat, elapsed: TimeInterval) {
+        // HyperVibe's gain curve was tuned in units of distance per report. The clickpad
+        // normally reports at 69 Hz, but a delayed report can span several samples.
+        // Normalize only the gain input. Never amplify a burst or discard finger travel.
+        let reportCount = elapsed.isFinite ? max(1, elapsed * 69) : 1
+        let v = hypot(deltaX, deltaY) / CGFloat(reportCount)
         let t = smoothstep(v, accelLowSpeed, accelHighSpeed)
         let accelMul = accelMin + (accelMax - accelMin) * t
         let effectiveSpeed = cursorSpeed * accelMul

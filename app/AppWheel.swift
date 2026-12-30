@@ -84,6 +84,16 @@ final class AppWheelModel: ObservableObject {
 
 // MARK: - View
 
+struct WheelCenter: View {
+    let diameter: CGFloat
+
+    var body: some View {
+        Circle()
+            .fill(Color(hex: 0x252830))
+            .frame(width: diameter, height: diameter)
+    }
+}
+
 struct AppWheelView: View {
     @ObservedObject var model: AppWheelModel
 
@@ -137,8 +147,9 @@ struct AppWheelView: View {
                 .animation(.spring(response: 0.30, dampingFraction: 0.78), value: model.wedgeAngle)
                 .animation(.easeOut(duration: 0.16), value: model.highlighted == nil)
 
+            WheelCenter(diameter: model.innerRadius * 2)
+
             // A continuous inner rim joins the selected wedge, including while selection changes.
-            // Keep the entire two-point stroke on the glass side of the hole.
             Circle()
                 .strokeBorder(Color.accentColor, lineWidth: 2)
                 .frame(width: (model.innerRadius + 2) * 2,
@@ -172,8 +183,6 @@ struct AppWheelView: View {
                             .delay(Double(i) * 0.035), value: model.presented)
             }
 
-            // The middle names what is about to happen, so the wheel never launches something the
-            // user did not read. Keep the text directly in the open centre.
             Group {
                 if let failed = model.failure {
                     // The pick isn't installed — say so where the name would have been, in a warning
@@ -184,11 +193,11 @@ struct AppWheelView: View {
                 } else if let i = model.highlighted, i < model.apps.count {
                     Text(model.apps[i].name)
                         .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(.white)
                 } else {
                     Text(model.apps.isEmpty ? "请在设置的轮盘中添加项目" : "触摸圆环选择")
                         .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.82))
                 }
             }
             .multilineTextAlignment(.center)

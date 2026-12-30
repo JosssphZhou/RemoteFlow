@@ -27,9 +27,38 @@ private struct WheelVerificationMain {
         let out = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
-        if !CommandLine.arguments.contains("--input-only") { try saveContract(out) }
+        if !CommandLine.arguments.contains("--input-only") {
+            try saveContract(out)
+            try verifyWheelCenter(out)
+        }
+        if CommandLine.arguments.contains("--headless") { return }
         try inputAndLifecycle()
         print("PASS: requested wheel verification contracts")
+    }
+
+    @MainActor private static func verifyWheelCenter(_ out: URL) throws {
+        let model = AppWheelModel()
+        model.presented = true
+        for state in ["empty", "idle", "selected", "unavailable"] {
+            if state == "idle" { model.load(["Safari", "Notes", "Music", "Mail", "Maps"]) }
+            if state == "selected" { model.setHighlight(0) }
+            if state == "unavailable" { model.flagNotInstalled("Safari") }
+            for scheme in [ColorScheme.light, .dark] {
+                let view = AppWheelView(model: model).environment(\.colorScheme, scheme)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 2
+                guard let image = renderer.cgImage else { fatalError("Could not render wheel") }
+                let bitmap = NSBitmapImageRep(cgImage: image)
+                let name = "wheel-\(state)-\(scheme)"
+                try bitmap.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent(name + ".png"))
+                // Between the text and the rim, the desktop must not show through.
+                let x = bitmap.pixelsWide / 2
+                let y = bitmap.pixelsHigh / 2 + Int(model.innerRadius * renderer.scale * 0.75)
+                let alpha = bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0
+                expect(alpha > 0.99, "\(name) has a transparent center (alpha \(alpha))")
+            }
+        }
+        print("PASS: opaque wheel center in light and dark appearances across all four states")
     }
 
     private static func saveContract(_ out: URL) throws {

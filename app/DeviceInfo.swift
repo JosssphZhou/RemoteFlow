@@ -73,8 +73,8 @@ final class DeviceInfo: ObservableObject {
 
     /// Begin periodic refresh. Cheap enough to poll, but battery only moves slowly.
     func start(interval: TimeInterval = 60) {
+        guard timer == nil else { return }
         refresh()
-        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.refresh()
         }
@@ -88,8 +88,8 @@ final class DeviceInfo: ObservableObject {
     func refresh() {
         guard !refreshing else { return }
         refreshing = true
-        let ifaces = Self.readInterfaces()
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ifaces = Self.readInterfaces()
             let bt = Self.readBluetooth()
             DispatchQueue.main.async {
                 guard let self else { return }

@@ -2,7 +2,6 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
-    /// Owned by the model (see `SettingsModel.device`) so the window controller drives its polling.
     @ObservedObject var device: DeviceInfo
 
     init(model: SettingsModel) {
@@ -11,7 +10,7 @@ struct SettingsView: View {
     }
 
     /// Read the SMAppService registration after each change.
-    @State private var launchAtLogin = LaunchAtLogin.state.isOn
+    @State private var launchAtLogin = false
     @State private var launchAtLoginError: String?
 
     private enum Panel: String, Identifiable {
@@ -86,6 +85,11 @@ struct SettingsView: View {
                 }
             case .tuning:
                 tuning
+                    .onAppear { if model.connected { device.start() } }
+                    .onChange(of: model.connected) { connected in
+                        if connected { device.start() } else { device.stop() }
+                    }
+                    .onDisappear { device.stop() }
             }
         }
         .alert(rf("Couldn’t save settings", "无法保存设置"),
@@ -94,7 +98,6 @@ struct SettingsView: View {
         } message: {
             Text(problem ?? "")
         }
-        .onChange(of: model.connected) { _ in device.refresh() }
     }
 
     private func save(_ newConfig: Config) {
@@ -109,7 +112,6 @@ struct SettingsView: View {
     private func present(_ page: Panel) {
         learning = false
         if page == .tuning {
-            device.refresh()
             launchAtLogin = LaunchAtLogin.state.isOn
         }
         panel = page
