@@ -1,38 +1,88 @@
-# RemoteFlow
+<p align="center">
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-Wheel-EN.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/remoteflow-still.webp">
+      <img src="docs/images/remoteflow-hero.webp" width="100%" alt="RemoteFlow demo. Choose Notes, GitHub or Select All on the wheel, then map Play/Pause to ⌘A.">
+    </picture>
+  </a>
+</p>
 
-[简体中文](README.zh-CN.md) | [Releases](https://github.com/JosssphZhou/RemoteFlow/releases)
+<h3 align="center">Control your Mac with your Apple TV Remote.</h3>
 
-Use a third-generation Siri Remote as a programmable Mac controller. Turn the ring to scroll, open a radial app launcher, or assign different actions in each app.
+<p align="center">
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-0.1.0-beta.1-arm64.zip"><img src="docs/images/download-mac.svg" width="216" height="46" alt="Download RemoteFlow for Mac (Apple silicon, ZIP)"></a><br>
+  <sub>Apple silicon | macOS 13+ | USB-C Siri Remote (3rd generation, A2854)</sub><br>
+  <sub>Developer ID signed. This beta is unnotarized and macOS may block it. <a href="#build-from-source">Build from source</a></sub>
+</p>
 
-## Trying the beta
+<!-- badges:start -->
+<p align="center">
+  <a href="https://github.com/JosssphZhou/RemoteFlow/stargazers"><img src="https://img.shields.io/github/stars/JosssphZhou/RemoteFlow" alt="GitHub stars"></a>
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/RemoteFlow-0.1.0%20Beta%201-blue" alt="RemoteFlow 0.1.0 Beta 1"></a>
+  <a href="https://github.com/JosssphZhou/RemoteFlow/actions/workflows/ci.yml"><img src="https://github.com/JosssphZhou/RemoteFlow/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
+</p>
+<!-- badges:end -->
 
-Target hardware is an Apple silicon Mac running macOS 13 or later and the USB-C Siri Remote (A2854). The app uses private macOS frameworks. Compatibility can change with macOS updates. Hardware verification is pending.
+<p align="center">
+  English | <a href="README.zh-CN.md">简体中文</a><br>
+  <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-Wheel-EN.mp4">English film (12 s, MP4 with sound)</a> | <a href="https://github.com/JosssphZhou/RemoteFlow/releases/tag/v0.1.0-beta.1">Release notes</a>
+</p>
 
-1. Quit HyperVibe or any other remote controller. Pair the remote in System Settings → Bluetooth. Hold Back and Volume Up together near your Mac to enter pairing mode.
-2. Build from source below, or download the RemoteFlow app archive when a beta is listed under Releases. Move RemoteFlow.app to Applications. This is a menu bar app.
-3. Allow Accessibility for keyboard and pointer actions and Input Monitoring for remote input. Relaunch if prompted.
-4. Choose the recommended layout, start without custom bindings, or copy your existing HyperVibe profile. The original file is untouched. Only import profiles you trust. They can execute Shell and AppleScript commands.
-5. In Controls, choose a profile and click a button on the remote, or turn on Learn buttons and press the physical key. Pick an action on the right. Press Return to save a text field. Changes apply immediately.
+## What RemoteFlow is
 
-## Recommended layout
+RemoteFlow is an open-source Mac menu bar app for the Siri Remote. Hold the voice button to dictate into a note using your Mac’s microphone. Press TV to bring up a wheel of apps, websites and keyboard shortcuts. Give the same button a different job in each app.
 
-| Control | Action |
+## Why RemoteFlow
+
+The wheel in [codex-siri-remote](https://github.com/luobosibing2/codex-siri-remote/blob/3da8bc74cc840c3e048448de203586cd24108f6a/app/AppWheel.swift#L324-L384) and [SiriRemoteForge](https://github.com/HOLODATA-COM/SiriRemoteForge/blob/b4b72f0a0213002a23a85bd1c4b1214b3ac041bf/app/AppWheel.swift#L324-L384) follows the Mac pointer to pick an app. RemoteFlow reads your thumb’s position on the ring and lets you mix three kinds of actions.
+
+- **Leave the pointer where it is.** Touch a sector, lift your thumb, then press the center to confirm. The selection stays put. Press Back to cancel.
+- **Put Notes, GitHub and ⌘A on one wheel.** Open an app, visit a website or send a shortcut to the active window. Choose and reorder the items in **Wheel**.
+- **Press the button you want to change.** Turn on **Learn buttons** to jump to its settings. Make Play/Pause select all in Notes and advance a slide in Keynote.
+- **Run several steps with one press.** Assign a macOS Shortcut by name, or enter up to 32 keystrokes under **Key sequence**. Try `cmd+a, cmd+c` to select and copy the text in a document.
+
+<p align="center">
+  <img src="docs/images/controls-en.webp" width="660" alt="RemoteFlow Controls with app profiles on the left, clickable remote in the middle and button actions on the right"><br>
+  <sub>The beta’s Controls screen with a blank profile. The film illustrates a custom setup.</sub>
+</p>
+
+## How to use
+
+### Pair and install
+
+1. Quit other remote utilities. Open **System Settings → Bluetooth** on your Mac. Hold **Back + Volume Up** on the remote near the Mac, then select it in Bluetooth.
+2. Unzip the [Mac download](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.1/RemoteFlow-0.1.0-beta.1-arm64.zip), drag **RemoteFlow.app** into **Applications** and open it. Look for the remote in the menu bar. If macOS blocks the app, keep security protections on and [build locally](#build-from-source).
+3. In **Privacy & Security**, allow **Accessibility** for keyboard and pointer actions and **Input Monitoring** for remote input. Restart RemoteFlow if prompted.
+4. Choose the recommended layout, start blank or copy a HyperVibe profile. The original stays untouched. Only import profiles you trust. Shell and AppleScript actions can run commands on your Mac.
+
+### Try the setup in the film
+
+1. Open **Controls → Add** and choose Notes. Unchanged buttons inherit the **Global** profile.
+2. Click **Play / Pause** on the onscreen remote, or turn on **Learn buttons** and press it on the physical remote. Set **Tap** to **Keystroke**, type `cmd+a` and press Return. Try it in a note.
+3. In **Wheel**, keep Notes and add **Website** (`https://github.com`) and **Keyboard shortcut** (`cmd+a`). With the recommended layout, press **TV** to open the wheel. When the wheel is closed, slide around the ring to scroll.
+
+<details>
+<summary>Recommended buttons and configuration</summary>
+
+| Button | Action |
 | --- | --- |
+| Siri / voice | Hold Fn for dictation through the Mac microphone |
 | TV | Open or close the wheel |
-| Touch ring, then center | Select and open an app |
-| Back | Delete, hold to repeat. Cancels an open wheel |
-| Play/Pause | Return |
-| Volume up / down | Undo / redo |
+| Back | Delete, hold to repeat, or cancel the wheel |
+| Play / Pause | Return |
+| Volume + / − | Undo / Redo |
 | Power | Minimize the active window |
-| Siri | Hold Fn for dictation using your Mac microphone |
 
-Choose Wheel to arrange apps, shortcuts and websites. Edit the Codex item if its installation path differs. For a key sequence enter comma-separated shortcuts such as `cmd+c, cmd+v`. For a macOS Shortcut enter its exact name. Use Add to choose an app and create a profile that inherits Global. An empty profile keeps native behavior.
+Settings live in `~/.config/remoteflow/config.jsonc`. See the [sample layout](examples/wheel.jsonc). If Codex is installed elsewhere, choose its actual location in Wheel.
 
-Automatic Return after Typeless dictation is off by default. Turning it on can submit text without another confirmation. It currently recognizes the Chinese Codex composer. The app temporarily suspends the macOS remote control service to avoid opening Music and restores it on normal exit.
+Automatic Return after Typeless dictation is off by default. Enabling it can submit text without confirmation in a recognized Chinese-language Codex input field. RemoteFlow pauses the macOS remote service to prevent Music from opening and restores it on normal exit.
 
-## Build
+</details>
 
-Use Xcode with the macOS SDK. From a clean checkout run
+### Build from source
+
+With Xcode and the macOS SDK installed, run these commands from the repository root.
 
 ```sh
 cd app
@@ -41,8 +91,14 @@ HYPERVIBE_VERSION=0.1.0 HYPERVIBE_SIGN_MODE=adhoc ./create_app_bundle.sh
 open RemoteFlow.app
 ```
 
-Local builds use ad hoc signing. Configuration lives at `~/.config/remoteflow/config.jsonc`. The sample is [wheel.jsonc](examples/wheel.jsonc). The [historical upstream guide](UPSTREAM.md) describes other profiles, drivers and installers. Those installers are not for RemoteFlow.
+Local builds use ad hoc signing. RemoteFlow uses private macOS frameworks, so updates can affect compatibility. Physical remote testing for this beta is still pending. The installers in the [upstream guide](UPSTREAM.md) are for earlier projects.
 
-## Credits
+## Community
 
-Based on [codex-siri-remote](https://github.com/luobosibing2/codex-siri-remote) and [SiriRemoteForge](https://github.com/HOLODATA-COM/SiriRemoteForge). See [NOTICE](NOTICE) and [GPL-3.0-or-later](LICENSE).
+[Report a bug or request a feature](https://github.com/JosssphZhou/RemoteFlow/issues/new/choose) | [Contribute](CONTRIBUTING.md) | [Report a security issue](SECURITY.md)
+
+If RemoteFlow is useful to you, [give it a star](https://github.com/JosssphZhou/RemoteFlow).
+
+<p align="center"><img src="assets/logo.png" width="48" alt="RemoteFlow"></p>
+
+<p align="center"><sub>Based on <a href="https://github.com/luobosibing2/codex-siri-remote">codex-siri-remote</a> and <a href="https://github.com/HOLODATA-COM/SiriRemoteForge">SiriRemoteForge</a>. See <a href="NOTICE">credits</a> and the <a href="LICENSE">GPL-3.0-or-later license</a>.</sub></p>
