@@ -41,6 +41,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Settings UI
     private var settingsModel: SettingsModel?
     private var settingsWindow: SettingsWindowController?
+    private var tuningWindow: TuningWindowController?
     /// Debounces persisting Tuning-tab slider changes back into config.jsonc.
     private var tunePersistWork: DispatchWorkItem?
     
@@ -54,6 +55,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             model.config = config
             settingsModel = model
             model.onApply = { [weak self] _ in self?.scheduleTunePersist() }
+            let tuningWin = TuningWindowController(model: model)
+            tuningWindow = tuningWin
+            model.onOpenTuning = { [weak tuningWin] in tuningWin?.show() }
             settingsWindow = SettingsWindowController(model: model)
             NSApp.setActivationPolicy(.regular)
             settingsWindow?.show()
@@ -70,6 +74,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if let idx = CommandLine.arguments.firstIndex(of: "--snapshot-layout"),
            idx + 1 < CommandLine.arguments.count {
             LayoutSnapshot.renderAndExit(to: CommandLine.arguments[idx + 1])
+            return
+        }
+
+        // Headless self-QC: `--snapshot-tuning <path> [section]` renders the Tuning window to a PNG
+        // and exits, without seizing the remote or opening a window.
+        if let idx = CommandLine.arguments.firstIndex(of: "--snapshot-tuning"),
+           idx + 1 < CommandLine.arguments.count {
+            let sectionArg = idx + 2 < CommandLine.arguments.count ? CommandLine.arguments[idx + 2] : nil
+            let section = sectionArg.flatMap(TuningSection.init(rawValue:)) ?? .pointer
+            TuningSnapshot.renderAndExit(to: CommandLine.arguments[idx + 1], section: section)
             return
         }
 
@@ -242,10 +256,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settingsModel = model
         let settingsWin = SettingsWindowController(model: model)
         settingsWindow = settingsWin
+        let tuningWin = TuningWindowController(model: model)
+        tuningWindow = tuningWin
+        model.onOpenTuning = { [weak tuningWin] in tuningWin?.show() }
+        model.onOpenTouchMonitor = { [weak self] in self?.openTouchMonitor() }
         menuBarManager.onOpenSettings = { [weak settingsWin] in settingsWin?.show() }
-        // Convenience: `./HyperVibe --settings` pops the window open immediately.
+        menuBarManager.onOpenTuning = { [weak tuningWin] in tuningWin?.show() }
+        menuBarManager.onOpenWheel = { [weak settingsWin, weak model] in
+            model?.pendingOpenWheel = true
+            settingsWin?.show()
+        }
+        menuBarManager.onOpenTouchMonitor = { [weak self] in self?.openTouchMonitor() }
+        menuBarManager.onOpenConfig = {
+            if FileManager.default.fileExists(atPath: ConfigStore.path.path) {
+                NSWorkspace.shared.open(ConfigStore.path)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.path.deletingLastPathComponent()])
+            }
+        }
+        // Convenience: `./RemoteFlow --settings` or `--tuning` pops the window open immediately.
         if !FileManager.default.fileExists(atPath: ConfigStore.path.path) || CommandLine.arguments.contains("--settings") {
             DispatchQueue.main.async { settingsWin.show() }
+        } else if CommandLine.arguments.contains("--tuning") {
+            DispatchQueue.main.async { tuningWin.show() }
         }
 
         // The wheel toggle is an ordinary Action, dispatched through the existing executor.
@@ -350,11 +383,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // `--touch-monitor`: open the live view alongside normal operation, so the remote keeps
         // working while its raw data is on screen. Read-only; it only observes.
         if CommandLine.arguments.contains("--touch-monitor") {
-            let monitor = TouchMonitorWindowController()
-            touchMonitor = monitor
-            if let size = touchHandler?.surfaceDimensions { monitor.model.surface = size }
-            touchHandler?.onRawTouch = { [weak monitor] snaps in monitor?.model.ingest(snaps) }
-            DispatchQueue.main.async { monitor.show() }
+            DispatchQueue.main.async { [weak self] in self?.openTouchMonitor() }
         }
 
         // Radial app launcher. Modal while open: the handler routes every button here, Select
@@ -459,6 +488,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         mediaKeyInterceptor?.start()
     }
     
+    private func openTouchMonitor() {
+        let monitor = touchMonitor ?? TouchMonitorWindowController()
+        touchMonitor = monitor
+        if let size = touchHandler?.surfaceDimensions { monitor.model.surface = size }
+        touchHandler?.onRawTouch = { [weak monitor] snaps in monitor?.model.ingest(snaps) }
+        monitor.onClose = { [weak self] in
+            self?.touchHandler?.onRawTouch = nil
+            self?.touchMonitor = nil
+        }
+        monitor.show()
+    }
+
     /// Push cursor-feel settings from config into the touch handler (also called on hot reload).
     /// Push UI tuning values into the running touch handler (initial + on every settings change).
     private func applyTune(_ t: TuneSettings) {

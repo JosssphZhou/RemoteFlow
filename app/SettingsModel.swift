@@ -29,6 +29,12 @@ final class SettingsModel: ObservableObject {
 
     /// Set by AppDelegate to push values into the running TouchHandler.
     var onApply: ((TuneSettings) -> Void)?
+    /// Set by AppDelegate to open the dedicated Tuning & Settings window.
+    var onOpenTuning: (() -> Void)?
+    /// Set by AppDelegate to open the live Touch Monitor window.
+    var onOpenTouchMonitor: (() -> Void)?
+    /// Set by AppDelegate to request opening the Wheel editor inside the Controls window.
+    @Published var pendingOpenWheel: Bool = false
 
     init(initial: TuneSettings) {
         self.tune = initial

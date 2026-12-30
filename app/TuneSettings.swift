@@ -138,4 +138,64 @@ struct TuneSettings: Codable, Equatable {
             accelHighSpeed: circularAccelHighSpeed,
             accelCurve: circularAccelCurve)
     }
+
+    var matchingPointerPreset: PointerPreset? {
+        PointerPreset.matching(
+            cursorSpeed: cursorSpeed,
+            cursorDeadzone: cursorDeadzone,
+            accelMin: accelMin,
+            accelMax: accelMax,
+            accelLowSpeed: accelLowSpeed,
+            accelHighSpeed: accelHighSpeed
+        )
+    }
+
+    mutating func apply(_ preset: PointerPreset) {
+        let v = preset.values
+        cursorSpeed = v.cursorSpeed
+        cursorDeadzone = v.cursorDeadzone
+        accelMin = v.accelMin
+        accelMax = v.accelMax
+        accelLowSpeed = v.accelLowSpeed
+        accelHighSpeed = v.accelHighSpeed
+    }
+
+    mutating func resetPointer() {
+        let d = TuneSettings.default
+        cursorSpeed = d.cursorSpeed
+        cursorDeadzone = d.cursorDeadzone
+        accelMin = d.accelMin
+        accelMax = d.accelMax
+        accelLowSpeed = d.accelLowSpeed
+        accelHighSpeed = d.accelHighSpeed
+        clickRiseThreshold = d.clickRiseThreshold
+        pressMoveMax = d.pressMoveMax
+        findCursorEnabled = d.findCursorEnabled
+        focusFollowsCursor = d.focusFollowsCursor
+    }
+
+    mutating func resetScroll() {
+        let d = TuneSettings.default
+        circularEnabled = d.circularEnabled
+        circularMinRadius = d.circularMinRadius
+        circularStartThreshold = d.circularStartThreshold
+        circularPixelsPerRadian = d.circularPixelsPerRadian
+        circularScrollEase = d.circularScrollEase
+        circularInvert = d.circularInvert
+        circularAccelMin = d.circularAccelMin
+        circularAccelMax = d.circularAccelMax
+        circularAccelLowSpeed = d.circularAccelLowSpeed
+        circularAccelHighSpeed = d.circularAccelHighSpeed
+        circularAccelCurve = d.circularAccelCurve
+    }
+
+    mutating func resetButtons() {
+        let d = TuneSettings.default
+        holdThreshold = d.holdThreshold
+        holdThreshold2 = d.holdThreshold2
+        holdThreshold3 = d.holdThreshold3
+        holdCancelGrace = d.holdCancelGrace
+        doubleTapWindow = d.doubleTapWindow
+        spacesModeWindow = d.spacesModeWindow
+    }
 }

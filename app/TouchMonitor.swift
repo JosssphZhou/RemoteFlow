@@ -216,16 +216,30 @@ struct TouchMonitorView: View {
 final class TouchMonitorWindowController {
     let model = TouchMonitorModel()
     private var window: NSWindow?
+    private var closeObserver: NSObjectProtocol?
+    var onClose: (() -> Void)?
+
+    deinit {
+        if let obs = closeObserver { NotificationCenter.default.removeObserver(obs) }
+    }
 
     func show() {
         if let w = window { w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 450),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
-        w.title = "Siri Remote — 触摸监视"
+        w.title = rf("RemoteFlow - Touch Monitor", "Siri Remote — 触摸监视")
         w.contentView = NSHostingView(rootView: TouchMonitorView(model: model))
         w.center()
         w.isReleasedWhenClosed = false
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: w, queue: .main
+        ) { [weak self] _ in
+            self?.window = nil
+            if let obs = self?.closeObserver { NotificationCenter.default.removeObserver(obs) }
+            self?.closeObserver = nil
+            self?.onClose?()
+        }
         window = w
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
