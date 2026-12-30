@@ -1,254 +1,356 @@
-//
-//  LayoutView.swift
-//  HyperVibe (settings UI — Layout tab)
-//
-//  Read-only "what every button does" map, built from the live parsed Config. An app "Hub"
-//  row (one chip per mode) selects the mode being viewed; the drawn RemoteView on the left and
-//  a grouped input→mapping list on the right show, per key, the resolved action and whether it's
-//  Custom (defined in this mode), Inherited (from an ancestor mode), or System (unbound → native).
-//  Hovering a row lights the matching element on the remote.
-//
-
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
 struct LayoutView: View {
     let config: Config
-    /// Persist an edited config (writes config.jsonc → hot-reloads). Nil = read-only (snapshots).
-    var onSave: ((Config) -> Void)? = nil
-
-    @State private var selectedMode: String?
-    @State private var highlightedKey: String?
-    /// The input row currently open in the editor panel (nil = nothing selected).
+    private let onSave: ((Config) -> Void)?
+    private let openWheel: () -> Void
+    @Binding private var learning: Bool
     @State private var selectedKey: String?
-    @Environment(\.colorScheme) private var scheme
-    /// Editing scope: nil = base bindings; else a layer name — rows edit `"<layer>.<key>"` in the
-    /// current mode, i.e. "what this layer does in this app" (per-app layers).
-    @State private var editLayer: String? = nil
-    // "Add app / layer" popover state.
-    @State private var showAdd = false
-    @State private var addIsLayer = false
-    @State private var addName = ""
-    @State private var addTargetMode = "global"
+    @State private var selectedMode: String?
+    @State private var editLayer: String?
 
-    // The mode currently being viewed (falls back to the default if the selection is gone
-    // after a hot-reload).
+    init(config: Config, onSave: ((Config) -> Void)? = nil,
+         learning: Binding<Bool> = .constant(false),
+         openWheel: @escaping () -> Void = {}) {
+        self.config = config
+        self.onSave = onSave
+        self.openWheel = openWheel
+        _learning = learning
+    }
+
+    var body: some View {
+        RemoteView(highlightedKey: .constant(selectedKey == "button.select" ? "select" : selectedKey),
+                   onSelect: select)
+            .frame(width: 184, height: 628)
+            .popover(isPresented: Binding(get: { selectedKey != nil && onSave != nil },
+                                          set: { if !$0 { selectedKey = nil } }),
+                     attachmentAnchor: .point(UnitPoint(x: 1, y: anchorY / 628)), arrowEdge: .trailing) {
+                if let key = selectedKey, let save = onSave {
+                    MappingPanel(config: config, key: key, selectedMode: $selectedMode,
+                                 editLayer: $editLayer, save: save, openWheel: openWheel,
+                                 close: { selectedKey = nil })
+                        .id(key)
+                }
+            }
+            .onAppear { RemoteLearning.active = learning }
+            .onChange(of: learning) { active in
+                if active { selectedKey = nil }
+                RemoteLearning.active = active
+            }
+            .onReceive(NotificationCenter.default.publisher(for: RemoteLearning.picked)) { note in
+                guard learning, let key = note.object as? String else { return }
+                select(key)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+                guard let window = note.object as? NSWindow, window.title == "RemoteFlow" else { return }
+                stopLearning()
+                selectedKey = nil
+            }
+            .onDisappear { stopLearning() }
+    }
+
+    private func stopLearning() {
+        RemoteLearning.active = false
+        learning = false
+    }
+
+    private func select(_ key: String) {
+        stopLearning()
+        selectedKey = key == "select" ? "button.select" : key
+    }
+
+    private var anchorY: CGFloat {
+        switch selectedKey {
+        case "button.power": return 32.5
+        case "button.siri": return 228
+        case "button.tv", "button.menu": return 244.5
+        case "button.playPause": return 324.5
+        case "button.volumeUp": return 330.25
+        case "button.mute": return 404.5
+        case "button.volumeDown": return 398.75
+        case "ring.up": return 62
+        case "ring.down": return 176
+        default: return 119
+        }
+    }
+}
+
+private struct MappingPanel: View {
+    let config: Config
+    let key: String
+    @Binding var selectedMode: String?
+    @Binding var editLayer: String?
+    let save: (Config) -> Void
+    let openWheel: () -> Void
+    let close: () -> Void
+
+    @State private var more = false
+    @State private var editing: Slot?
+    @State private var showAdd = false
+    @State private var addIsMode = false
+    @State private var addName = ""
+    @State private var addTargetMode = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct Slot {
+        let key: String
+        let label: String
+    }
+
+    private static let names = [
+        "ring.up": "Ring ↑", "ring.down": "Ring ↓", "ring.left": "Ring ←", "ring.right": "Ring →",
+        "button.select": "Center click", "button.siri": "Siri / voice", "button.playPause": "Play / Pause",
+        "button.mute": "Mute", "button.volumeUp": "Volume +", "button.volumeDown": "Volume −",
+        "button.tv": "TV", "button.menu": "Back", "button.power": "Power", "touch": "Gestures",
+        "swipe.up": "Swipe ↑", "swipe.down": "Swipe ↓", "swipe.left": "Swipe ←",
+        "swipe.right": "Swipe →", "tap.two": "Two-finger tap"
+    ]
+    private static let gestures = ["swipe.up", "swipe.down", "swipe.left", "swipe.right", "tap.two"]
+
+    private var slots: [Slot] {
+        if key == "touch" { return Self.gestures.map { Slot(key: $0, label: Self.names[$0]!) } }
+        if Self.gestures.contains(key) { return [Slot(key: key, label: "Action")] }
+        var items = [Slot(key: key, label: "Tap"), Slot(key: key + ".double", label: "Double-tap"),
+                     Slot(key: key + ".hold", label: "Hold")]
+        if more {
+            items += [Slot(key: key + ".triple", label: "Triple-tap"),
+                      Slot(key: key + ".hold2", label: rf("Long hold", "长按第二段")),
+                      Slot(key: key + ".hold3", label: rf("Extra-long hold", "长按第三段"))]
+        }
+        return items
+    }
+
     private var mode: String {
-        if let m = selectedMode, config.modes[m] != nil { return m }
+        if let selectedMode, config.modes[selectedMode] != nil { return selectedMode }
         return config.defaultModeName
     }
 
-    /// The config key a row edits: base key, or `"<layer>.<key>"` when a layer scope is selected.
-    private func keyFor(_ base: String) -> String {
-        editLayer.map { "\($0).\(base)" } ?? base
-    }
-
-    /// Layer names referenced by any `.layer` binding — the layers you can scope editing to.
+    private var sortedModeNames: [String] { config.modes.keys.sorted() }
     private var layerNames: [String] {
-        var set = Set<String>()
-        for (_, m) in config.modes {
-            for (_, action) in m.bindings { if case let .layer(n) = action { set.insert(n) } }
+        var names = Set<String>()
+        for m in config.modes.values {
+            for action in m.bindings.values {
+                if case .layer(let name) = action { names.insert(name) }
+            }
         }
-        return set.sorted()
+        return names.sorted()
     }
 
-    /// When false, the content is laid out without a ScrollView — needed for offscreen
-    /// ImageRenderer snapshots (a ScrollView measures as empty when rendered headless).
-    var scrolls: Bool = true
-
-    init(config: Config, onSave: ((Config) -> Void)? = nil, scrolls: Bool = true, initialSelected: String? = nil) {
-        self.config = config
-        self.onSave = onSave
-        self.scrolls = scrolls
-        _selectedKey = State(initialValue: initialSelected)
+    private var layer: String? {
+        editLayer.flatMap { layerNames.contains($0) ? $0 : nil }
     }
 
-    @State private var learning = false
+    private func keyFor(_ raw: String) -> String {
+        layer.map { "\($0).\(raw)" } ?? raw
+    }
+
     var body: some View {
-        Group {
-            if scrolls {
-                HStack(spacing: 0) {
-                    ScrollView { hub }.frame(width: 206).background(.bar)
-                    Divider()
-                    ScrollView {
-                        VStack(spacing: 16) {
-                            RemoteView(highlightedKey: .constant(selectedKey != nil ? (editBase == "button.select" ? "select" : editBase) : highlightedKey),
-                                       onSelect: { selectedKey = $0 == "select" ? "button.select" : $0 })
-                            Toggle(rf("Learn buttons", "识别遥控器按键"), isOn: $learning)
-                                .toggleStyle(.switch).onChange(of: learning) { RemoteLearning.active = $0 }
-                        }.padding(.vertical, 18)
-                    }.frame(width: 242)
-                    Divider()
-                    VStack(spacing: 0) {
-                        layerBar
-                        if selectedKey != nil { ScrollView { editorPanel }.frame(height: 330) }
-                        ScrollView { VStack(spacing: 12) {
-                            ForEach(Self.groups, id: \.name) { group in groupCard(group).padding(.horizontal,22) }
-                        }.padding(.vertical,16) }
-                    }.frame(maxWidth: .infinity)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: RemoteLearning.picked)) { note in
-                    selectedKey = note.object as? String
-                    learning = false
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
-                    learning = false
-                }
-                .onDisappear { learning = false; RemoteLearning.active = false }
-            } else {
-                pageBody   // snapshot mode (onSave == nil → no editor anyway)
-            }
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private var pageBody: some View {
         VStack(alignment: .leading, spacing: 0) {
-            head
-            hub
-            layerBar
-            legend
-            stage
-            foot
-        }
-        .padding(.bottom, 8)
-    }
-
-    /// Scope-of-editing selector: base bindings, or "what a layer does in this app". Only shown once
-    /// at least one `.layer` binding exists. Combined with the app hub above, this is the layer × app
-    /// grid: pick an app, pick a layer, edit each input.
-    @ViewBuilder private var layerBar: some View {
-        if !layerNames.isEmpty {
-            HStack(spacing: 8) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.system(size: 11)).foregroundStyle(editLayer == nil ? .secondary : Color.accentColor)
-                Text(rf("Editing","编辑")).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                Picker("", selection: $editLayer) {
-                    Text(rf("Base bindings","基本按键")).tag(String?.none)
-                    ForEach(layerNames, id: \.self) { Text("layer \($0)").tag(String?.some($0)) }
+            if showAdd {
+                addPopover
+            } else if let slot = editing {
+                let binding = keyFor(slot.key)
+                HStack {
+                    Button { editing = nil } label: {
+                        Label(tr(Self.names[key] ?? key), systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(hex: 0x7CC9FF))
+                    Spacer()
+                    Text(tr(slot.label)).fontWeight(.semibold)
                 }
-                .labelsHidden().fixedSize()
-                Text(editLayer == nil
-                     ? "for \(mode == config.defaultModeName ? "Global" : mode)"
-                     : "→ what layer \(editLayer!) does in \(mode == config.defaultModeName ? "Global" : mode)")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                .padding(.bottom, 18)
+                ActionSlotEditor(action: config.modes[mode]?.bindings[binding],
+                                 modeNames: sortedModeNames) { action in
+                    save(config.setBinding(binding, to: action, inMode: mode))
+                    editing = nil
+                }
+                .id("\(mode)/\(binding)")
+            } else {
+                HStack(spacing: 8) {
+                    Text(tr(Self.names[key] ?? key))
+                        .font(.system(size: 18, weight: .semibold))
+                        .lineLimit(1).layoutPriority(1)
+                    Spacer(minLength: 0)
+                    profileMenu
+                }
+                .padding(.bottom, 12)
+                let controller = previewController()
+                ForEach(slots, id: \.key) { slot in
+                    slotRow(slot, controller)
+                    Rectangle().fill(Color(hex: 0x303237)).frame(height: 1)
+                }
+                footer.padding(.top, 14)
+            }
+        }
+        .padding(20)
+        .frame(width: 344)
+        .background(Color(hex: 0x141517))
+        .foregroundStyle(Color(hex: 0xF5F6F8))
+        .environment(\.colorScheme, .dark)
+        .onExitCommand(perform: close)
+    }
+
+    // Ask the live mapping engine which binding wins, including per-app layer overrides.
+    private final class Preview: ActionExecutor {
+        func execute(_ action: Action, payload: EventPayload?) {}
+    }
+
+    private func previewController() -> Controller {
+        let engine = MappingEngine(config: config)
+        engine.switchMode(to: mode)
+        let controller = Controller(engine: engine, executor: Preview())
+        if let layer { controller.pushLayer(layer) }
+        return controller
+    }
+
+    private func slotRow(_ slot: Slot, _ controller: Controller) -> some View {
+        let action = controller.resolvedAction(for: slot.key)
+        let inherited = action != nil && config.modes[mode]?.bindings[keyFor(slot.key)] == nil
+        let caption = action.map(label) ?? rf("Not set", "未设置")
+        return Button { editing = slot } label: {
+            HStack {
+                Text(tr(slot.label)).font(.system(size: 14, weight: .medium))
                 Spacer()
+                if inherited { Text(tr("Inherited")).font(.caption).foregroundStyle(.secondary) }
+                Text(verbatim: caption)
+                    .lineLimit(1).minimumScaleFactor(0.83)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(action == nil ? Color(hex: 0xA3A7AE) : .white)
+                    .padding(.horizontal, 5)
+                    .frame(width: 112, height: 32)
+                    .background(LinearGradient(colors: action == nil ? [Color(hex: 0x202125)] : [Color(hex: 0x36383D), Color(hex: 0x28292E)],
+                                               startPoint: .top, endPoint: .bottom),
+                                in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(action == nil ? 0.045 : 0.19)))
             }
-            .padding(.horizontal, 26).padding(.vertical, 5)
-            .background(editLayer == nil ? Color.clear : Color.accentColor.opacity(0.06))
+            .frame(height: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("mapping." + slot.key)
+        .help(caption)
+    }
+
+    private func label(_ action: Action) -> String {
+        switch action {
+        case .shell(let command):
+            return tr(command.hasPrefix("# RemoteFlow keys: ") ? "Key sequence" : "Shell")
+        case .applescript: return "AppleScript"
+        case .launch(nil, let url?) where url.hasPrefix("shortcuts://run-shortcut?"):
+            return URLComponents(string: url)?.queryItems?.first { $0.name == "name" }?.value ?? tr("Shortcut")
+        case .workflow(let intent): return rf(action.displayLabel, tr(intent.rawValue))
+        case .media(let key), .mouse(let key): return rf(action.displayLabel, tr(key))
+        case .mode(let name), .layer(let name): return name
+        case .brightness(let level): return "\(Int(level * 100))%"
+        default: return tr(action.displayLabel)
         }
     }
 
-    // MARK: - Head
-
-    private var head: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("LAYOUT")
-                .font(.system(size: 11, weight: .heavy)).tracking(1.4)
-                .foregroundStyle(.secondary)
-            Text("What every button does")
-                .font(.system(size: 22, weight: .bold))
-            Text("Pick an app from the hub. Anything not set for that app falls back to Global, then to the remote's native behavior.")
-                .font(.system(size: 12)).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 26).padding(.top, 20).padding(.bottom, 4)
-    }
-
-    // MARK: - Hub (one chip per mode)
-
-    private var hub: some View {
-        let apps = config.appsByMode
-        let def = config.defaultModeName
-        let layers = Set(layerNames)   // layer modes are edited via the layer selector, not as apps
-        let modes = config.modes.keys.filter { !layers.contains($0) }.sorted { a, b in
-            if a == def { return true }
-            if b == def { return false }
-            return chipTitle(a, apps: apps, isDefault: false) < chipTitle(b, apps: apps, isDefault: false)
-        }
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(rf("Profiles", "应用配置"))
-                .font(.system(size: 11, weight: .heavy)).tracking(1)
-                .foregroundStyle(.secondary)
-            ForEach(modes, id: \.self) { m in
-                chip(mode: m,
-                     title: chipTitle(m, apps: apps, isDefault: m == def),
-                     icon: chipIcon(m, apps: apps, isDefault: m == def),
-                     count: config.modes[m]?.bindings.count ?? 0)
+    private var footer: some View {
+        HStack(spacing: 12) {
+            if key != "touch", !Self.gestures.contains(key) {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { more.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(more ? rf("Less", "收起") : rf("More gestures", "更多手势"))
+                        Image(systemName: more ? "chevron.up" : "chevron.down").font(.system(size: 10))
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color(hex: 0xA3A7AE))
             }
-            addChip
+            if key == "button.select" || key.hasPrefix("ring.") {
+                Menu(tr("Gestures")) {
+                    ForEach(Self.gestures, id: \.self) { gesture in
+                        Button(tr(Self.names[gesture]!)) { editing = Slot(key: gesture, label: Self.names[gesture]!) }
+                    }
+                }
+                .fixedSize()
+            }
             Spacer(minLength: 0)
+            if key == "button.tv" {
+                Button(rf("Edit wheel", "编辑轮盘")) {
+                    close()
+                    DispatchQueue.main.async { openWheel() }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color(hex: 0x7CC9FF))
+                .accessibilityIdentifier("mapping.wheel")
+            } else {
+                Button(rf("Done", "完成"), action: close)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(hex: 0x7CC9FF))
+                    .keyboardShortcut(.defaultAction)
+            }
         }
-        .padding(.horizontal, 26).padding(.top, 14).padding(.bottom, 6)
+        .font(.system(size: 12, weight: .medium))
     }
 
-    private func chip(mode m: String, title: String, icon: String, count: Int) -> some View {
-        let on = m == mode
-        return Button {
-            selectedMode = m
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
-                    .background(RoundedRectangle(cornerRadius: 6)
-                        .fill(on ? Color.white.opacity(0.22) : Color(nsColor: .textBackgroundColor)))
-                    .overlay(RoundedRectangle(cornerRadius: 6)
-                        .stroke(on ? Color.clear : Color.secondary.opacity(0.25), lineWidth: 1))
-                Text(tr(title)).font(.system(size: 13, weight: .medium))
-                Text("\(count)").font(.system(size: 11, weight: .semibold))
-                    .monospacedDigit().opacity(0.65)
-            }
-            .padding(.leading, 9).padding(.trailing, 13).padding(.vertical, 7)
-            .foregroundStyle(on ? Color.white : Color.primary)
-            .background(RoundedRectangle(cornerRadius: 11)
-                .fill(on ? Color.accentColor : Color(nsColor: .controlBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 11)
-                .stroke(on ? Color.clear : Color.secondary.opacity(0.22), lineWidth: 1))
-            .shadow(color: on ? Color.accentColor.opacity(0.3) : .clear, radius: 5, y: 2)
-        }
-        .buttonStyle(.plain)
+    private func title(for name: String) -> String {
+        if name == config.defaultModeName { return rf("All apps", "所有应用") }
+        if let id = config.appsByMode[name]?.sorted().first { return Self.friendlyApp(id) }
+        return name
     }
 
-    private var addChip: some View {
-        Button {
-            addName = ""; addIsLayer = false; addTargetMode = config.defaultModeName; showAdd = true
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "plus")
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
-                Text(tr("Add…")).font(.system(size: 13))
+    private var profileMenu: some View {
+        Menu {
+            Picker(tr("App profile"), selection: Binding(get: { mode }, set: { selectedMode = $0 })) {
+                Text(title(for: config.defaultModeName)).tag(config.defaultModeName)
+                ForEach(sortedModeNames.filter { $0 != config.defaultModeName }, id: \.self) { m in
+                    Text(verbatim: title(for: m)).tag(m)
+                }
             }
-            .padding(.leading, 9).padding(.trailing, 13).padding(.vertical, 7)
-            .foregroundStyle(.secondary)
-            .background(RoundedRectangle(cornerRadius: 11).fill(Color(nsColor: .controlBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.secondary.opacity(0.22), lineWidth: 1))
+            .pickerStyle(.inline)
+            if !layerNames.isEmpty {
+                Picker(tr("Layer"), selection: $editLayer) {
+                    Text(rf("Base", "基本按键")).tag(String?.none)
+                    ForEach(layerNames, id: \.self) { name in Text(verbatim: name).tag(String?.some(name)) }
+                }
+            }
+            Divider()
+            Button(tr("Add…")) {
+                addName = ""
+                addIsMode = false
+                addTargetMode = config.defaultModeName
+                showAdd = true
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: layer == nil ? "globe" : "square.stack.3d.up")
+                Text(verbatim: [title(for: mode), layer].compactMap { $0 }.joined(separator: " / "))
+                    .lineLimit(1).truncationMode(.middle)
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(onSave == nil)
-        .popover(isPresented: $showAdd, arrowEdge: .bottom) { addPopover }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .frame(maxWidth: 136)
+        .fixedSize(horizontal: true, vertical: true)
+        .padding(.horizontal, 8)
+        .frame(height: 26)
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityIdentifier("mapping.profile")
     }
 
     private var addPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("", selection: $addIsLayer) {
+            Picker("", selection: $addIsMode) {
                 Text(tr("App profile")).tag(false)
-                Text(tr("Layer")).tag(true)
+                Text(tr("Mode")).tag(true)
             }.pickerStyle(.segmented).labelsHidden()
-            if addIsLayer {
-                TextField(rf("Layer name","按键层名称"), text: $addName).textFieldStyle(.roundedBorder)
-                Text(rf("Hold a layer key to activate its bindings.", "按住绑定的按键即可临时启用该层。"))
+            if addIsMode {
+                TextField(rf("Mode name", "模式名称"), text: $addName).textFieldStyle(.roundedBorder)
+                Text(rf("Assign a Mode action to switch to this profile.", "将按键动作设为「模式」即可切换到此配置。"))
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 HStack(spacing: 6) {
                     TextField(rf("App bundle ID","应用标识符"), text: $addName)
                         .textFieldStyle(.roundedBorder)
                     Button { chooseApp() } label: { Image(systemName: "folder") }
-                        .help("Choose an app — its bundle id is filled in automatically")
+                        .help(tr("Choose app"))
                 }
                 HStack(spacing: 6) {
                     Text(tr("uses mode")).font(.system(size: 11)).foregroundStyle(.secondary)
@@ -265,7 +367,7 @@ struct LayoutView: View {
                     .disabled(addName.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
-        .padding(16).frame(width: 300)
+        .frame(maxWidth: .infinity)
     }
 
     /// Open an app-picker (scoped to /Applications) and fill the bundle-id field from the chosen app.
@@ -283,234 +385,19 @@ struct LayoutView: View {
 
     private func createAdd() {
         let name = addName.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty, let onSave = onSave else { showAdd = false; return }
-        if addIsLayer {
-            onSave(config.addMode(name, inherits: config.defaultModeName))
+        guard !name.isEmpty else { showAdd = false; return }
+        if addIsMode {
+            save(config.addMode(name, inherits: config.defaultModeName))
             selectedMode = name
         } else {
             let own = addTargetMode == config.defaultModeName
             let target = own ? name : addTargetMode
             let base = own && config.modes[target] == nil ? config.addMode(target, inherits: config.defaultModeName) : config
-            onSave(base.setAppProfile(bundleID: name, mode: target))
+            save(base.setAppProfile(bundleID: name, mode: target))
             selectedMode = target
         }
+        editLayer = nil
         showAdd = false
-    }
-
-    // MARK: - Legend
-
-    private var legend: some View {
-        HStack(spacing: 16) {
-            legendItem(.accentColor, "Custom in this app")
-            legendItem(.secondary, "Global / Inherited")
-            legendItem(Color.secondary.opacity(0.55), "System / native")
-        }
-        .font(.system(size: 11.5)).foregroundStyle(.secondary)
-        .padding(.horizontal, 26).padding(.vertical, 6)
-    }
-
-    private func legendItem(_ color: Color, _ text: String) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 9, height: 9)
-            Text(text)
-        }
-    }
-
-    // MARK: - Stage: remote + list
-
-    private var stage: some View {
-        HStack(alignment: .top, spacing: 18) {
-            VStack(spacing: 13) {
-                // The remote reflects the SELECTED input persistently (so it doesn't desync when
-                // the mouse moves toward the editor); it follows hover only when nothing is
-                // selected. `editBase` maps the selected row (e.g. ring.up.hold) to its element.
-                RemoteView(highlightedKey: .constant(selectedKey != nil ? (editBase == "button.select" ? "select" : editBase) : highlightedKey),
-                           onSelect: onSave == nil ? nil : { key in
-                    selectedKey = key       // click a remote button → open its editor row + keep it lit
-                    highlightedKey = key
-                })
-                Text("Aluminum Siri Remote (3rd gen). Click an input to edit it.")
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 200)
-            }
-            .padding(.horizontal, 8).padding(.top, 6)
-
-            VStack(spacing: 16) {
-                ForEach(Self.groups, id: \.name) { group in
-                    groupCard(group)
-                }
-            }
-        }
-        .padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 16)
-    }
-
-    private func groupCard(_ group: InputGroup) -> some View {
-        VStack(spacing: 0) {
-            Text(tr(group.name).uppercased())
-                .font(.system(size: 11, weight: .heavy)).tracking(1)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(Color.secondary.opacity(0.06))
-            ForEach(Array(group.rows.enumerated()), id: \.element.key) { idx, row in
-                if idx > 0 { Divider() }
-                mappingRow(row)
-            }
-        }
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
-    }
-
-    private func mappingRow(_ row: InputRow) -> some View {
-        let r = resolve(keyFor(row.key))
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(tr(row.name)).font(.system(size: 13.5, weight: .medium))
-
-            }
-            .frame(minWidth: 150, alignment: .leading)
-            Spacer(minLength: 8)
-            Text(tr(r.label))
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(r.kind == .system ? .secondary : .primary)
-                .multilineTextAlignment(.trailing)
-            tag(r)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .contentShape(Rectangle())
-        .background(rowBackground(row))
-        .onHover { hovering in
-            if hovering { highlightedKey = row.hotspot }
-            else if highlightedKey == row.hotspot { highlightedKey = nil }
-        }
-        .onTapGesture {
-            guard onSave != nil else { return }
-            selectedKey = (selectedKey == row.key) ? nil : row.key
-            highlightedKey = row.hotspot
-        }
-    }
-
-    private func rowBackground(_ row: InputRow) -> Color {
-        if selectedKey == row.key { return Color.accentColor.opacity(0.16) }
-        if highlightedKey == row.hotspot { return Color.accentColor.opacity(0.07) }
-        return Color.clear
-    }
-
-    private func tag(_ r: Resolved) -> some View {
-        let dark = scheme == .dark
-        // Readable text (clears WCAG AA ~4.5:1 on the light pill): darken the accent toward black in
-        // light mode / lighten toward white in dark mode; use near-primary greys for the rest.
-        let accentText = Color(nsColor: NSColor.controlAccentColor
-            .blended(withFraction: dark ? 0.5 : 0.5, of: dark ? .white : .black) ?? .controlAccentColor)
-        let (bg, fg): (Color, Color)
-        switch r.kind {
-        case .custom:    bg = Color.accentColor.opacity(dark ? 0.30 : 0.18); fg = accentText
-        case .inherited: bg = Color.secondary.opacity(dark ? 0.30 : 0.20);  fg = .primary.opacity(0.85)
-        case .system:    bg = Color.secondary.opacity(dark ? 0.22 : 0.14);  fg = .primary.opacity(0.62)
-        }
-        return Text(tr(r.tag))
-            .font(.system(size: 10.5, weight: .bold)).tracking(0.3)
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Capsule().fill(bg))
-            .foregroundStyle(fg)
-    }
-
-    // MARK: - Foot
-
-    private var foot: some View {
-        Text("Click any input to edit its Tap / Double-tap / Hold actions — changes save to config.jsonc and apply live.")
-            .font(.system(size: 11.5)).foregroundStyle(.secondary)
-            .padding(.horizontal, 26).padding(.top, 6).padding(.bottom, 18)
-    }
-
-    // MARK: - Resolution
-
-    private enum Kind { case custom, inherited, system }
-    private struct Resolved { let label: String; let kind: Kind; let tag: String }
-
-    private func resolve(_ key: String) -> Resolved {
-        if let res = config.resolveBinding(key, in: mode) {
-            if res.sourceMode == mode {
-                return Resolved(label: res.action.displayLabel, kind: .custom, tag: "Custom")
-            }
-            let tag = res.sourceMode == config.defaultModeName ? "Global" : "Inherited"
-            return Resolved(label: res.action.displayLabel, kind: .inherited, tag: tag)
-        }
-        return Resolved(label: Self.nativeLabel(key), kind: .system, tag: "System")
-    }
-
-    // MARK: - Static tables
-
-    private struct InputRow {
-        let key: String
-        let name: String
-        /// `.hold` variants light the base ring element (ring.up.hold → ring.up).
-        var hotspot: String { key.hasSuffix(".hold") ? String(key.dropLast(5)) : key }
-    }
-    private struct InputGroup { let name: String; let rows: [InputRow] }
-
-    private static let groups: [InputGroup] = [
-        InputGroup(name: "Clickpad", rows: [
-            InputRow(key: "ring.up",      name: "Ring ↑"),
-            InputRow(key: "ring.up.hold", name: "Ring ↑ · hold"),
-            InputRow(key: "ring.down",    name: "Ring ↓"),
-            InputRow(key: "ring.left",    name: "Ring ←"),
-            InputRow(key: "ring.right",   name: "Ring →"),
-            InputRow(key: "button.select",       name: "Center click"),
-            InputRow(key: "touch",        name: "Touch surface"),
-        ]),
-        InputGroup(name: "Buttons", rows: [
-            InputRow(key: "button.siri",       name: "Siri / voice"),
-            InputRow(key: "button.playPause",  name: "Play / Pause"),
-            InputRow(key: "button.mute",       name: "Mute"),
-            InputRow(key: "button.volumeUp",   name: "Volume +"),
-            InputRow(key: "button.volumeDown", name: "Volume −"),
-            InputRow(key: "button.tv",         name: "TV"),
-            // The physical Back button (‹) reports HID usage 0x86 → config key `button.menu`.
-            InputRow(key: "button.menu",       name: "Back"),
-            InputRow(key: "button.power",      name: "Power"),
-        ]),
-        InputGroup(name: "Gestures", rows: [
-            InputRow(key: "swipe.up",    name: "Swipe ↑"),
-            InputRow(key: "swipe.down",  name: "Swipe ↓"),
-            InputRow(key: "swipe.left",  name: "Swipe ←"),
-            InputRow(key: "swipe.right", name: "Swipe →"),
-            InputRow(key: "tap.two",     name: "Two-finger tap"),
-        ]),
-    ]
-
-    /// The remote's native behavior text for an unbound key.
-    private static func nativeLabel(_ key: String) -> String {
-        switch key {
-        case "button.select":            return "Click"
-        case "touch":             return "Move · Scroll · Swipe"
-        case "button.siri":       return "Siri"
-        case "button.playPause":  return "Play / Pause"
-        case "button.mute":       return "Mute"
-        case "button.volumeUp":   return "Volume +"
-        case "button.volumeDown": return "Volume −"
-        case "button.tv":         return "Control Center"
-        case "button.menu":       return "Back"
-        case "button.power":      return "Sleep / Wake"
-        default:                  return "—"   // ring directions (incl. .hold), swipes, tap.two
-        }
-    }
-
-    // MARK: - Chip labels
-
-    private func chipTitle(_ m: String, apps: [String: [String]], isDefault: Bool) -> String {
-        if isDefault { return "Global" }
-        if let first = apps[m]?.first { return Self.friendlyApp(first) }
-        return m.prefix(1).uppercased() + m.dropFirst()
-    }
-
-    private func chipIcon(_ m: String, apps: [String: [String]], isDefault: Bool) -> String {
-        if isDefault { return "globe" }
-        if let first = apps[m]?.first { return Self.appIcon(first) }
-        return "app.dashed"
     }
 
     private static func friendlyApp(_ id: String) -> String {
@@ -531,118 +418,9 @@ struct LayoutView: View {
         return last.prefix(1).uppercased() + last.dropFirst()
     }
 
-    private static func appIcon(_ id: String) -> String {
-        switch id {
-        case "com.apple.Music":       return "music.note"
-        case "com.apple.Safari":      return "safari"
-        case "com.apple.TV":          return "tv"
-        case "com.microsoft.VSCode":  return "chevron.left.forwardslash.chevron.right"
-        case "com.google.Chrome":     return "globe"
-        case "com.apple.finder":      return "folder"
-        case "com.apple.mail":        return "envelope"
-        default:                      return "app.dashed"
-        }
-    }
-
-    // MARK: - Editor panel (edit the selected input's slots, per mode)
-
-    /// Base input key for the editor: strip a `.hold*`/`.double` suffix so selecting any row of an
-    /// input shows ALL its slots.
-    private var editBase: String {
-        guard let k = selectedKey else { return "" }
-        for suffix in [".hold3", ".hold2", ".hold", ".double", ".triple"] where k.hasSuffix(suffix) {
-            return String(k.dropLast(suffix.count))
-        }
-        return k
-    }
-
-    private var sortedModeNames: [String] { config.modes.keys.sorted() }
-
-    private struct Slot { let slotKey: String; let label: String }
-    private func slots(for base: String) -> [Slot] {
-        if base.hasPrefix("ring.") || base.hasPrefix("button.") {
-            return [
-                Slot(slotKey: base,             label: "Tap"),
-                Slot(slotKey: base + ".double", label: "Double-tap"),
-                // Binding this delays THIS key's double-tap by one doubleTapWindow — the double can
-                // no longer fire on its own press, because a third tap may still be coming. Nothing
-                // else is affected, and the plain tap is never delayed by either.
-                Slot(slotKey: base + ".triple", label: "Triple-tap"),
-                Slot(slotKey: base + ".hold",   label: "Hold"),
-                Slot(slotKey: base + ".hold2",  label: "Hold ··"),
-                Slot(slotKey: base + ".hold3",  label: "Hold ···"),
-            ]
-        }
-        // Swipes / two-finger tap are one-shot gesture events — a single action, no hold/double.
-        if base.hasPrefix("swipe.") || base == "tap.two" {
-            return [Slot(slotKey: base, label: "Action")]
-        }
-        return []
-    }
-
-    private func saveSlot(_ slotKey: String, _ action: Action?) {
-        onSave?(config.setBinding(keyFor(slotKey), to: action, inMode: mode))
-    }
-
-    static func inputName(_ key: String) -> String {
-        for g in groups { for r in g.rows where r.key == key { return r.name } }
-        switch key {
-        case "ring.up": return "Ring ↑"; case "ring.down": return "Ring ↓"
-        case "ring.left": return "Ring ←"; case "ring.right": return "Ring →"
-        default: return key
-        }
-    }
-
-    private var editorPanel: some View {
-        let base = editBase
-        let theSlots = slots(for: base)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(tr("EDIT")).font(.system(size: 11, weight: .heavy)).tracking(1).foregroundStyle(.secondary)
-                Text(tr(Self.inputName(base))).font(.system(size: 13, weight: .semibold))
-                if let layer = editLayer {
-                    Text("· layer \(layer)").font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-                Text(mode == config.defaultModeName ? tr("Global") : mode)
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                Spacer()
-                Button { selectedKey = nil } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }.buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 11)
-            .background(Color.secondary.opacity(0.06))
-
-            if theSlots.isEmpty {
-                Text(tr("This input is handled natively and isn't remappable here."))
-                    .font(.system(size: 12)).foregroundStyle(.secondary).padding(16)
-            } else {
-                ForEach(Array(theSlots.enumerated()), id: \.element.slotKey) { idx, slot in
-                    if idx > 0 { Divider() }
-                    HStack(spacing: 12) {
-                        Text(tr(slot.label)).font(.system(size: 13, weight: .medium))
-                            .frame(width: 92, alignment: .leading)
-                        ActionSlotEditor(
-                            action: config.modes[mode]?.bindings[keyFor(slot.slotKey)],
-                            modeNames: sortedModeNames,
-                            onChange: { saveSlot(slot.slotKey, $0) }
-                        )
-                        .id("\(mode)/\(editLayer ?? "-")/\(slot.slotKey)")
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 9)
-                }
-            }
-        }
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.accentColor.opacity(0.4), lineWidth: 1))
-        .padding(.horizontal, 22).padding(.top, 4).padding(.bottom, 10)
-    }
 }
 
-/// Per-slot action editor: pick an action type + its params; commits via `onChange`.
+/// Edits are local to the selected slot until Return or Save confirms them.
 private struct ActionSlotEditor: View {
     let action: Action?
     let modeNames: [String]
@@ -668,21 +446,13 @@ private struct ActionSlotEditor: View {
     @State private var repDelay: Double = 0.3       // repeatKey timing, kept from the loaded action
     @State private var repInterval: Double = 0.045
     @State private var altLaunch: String = ""       // the launch field NOT being edited (url ↔ app)
-    @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(spacing: 8) {
-            // Computed binding: `set` runs only on a USER pick, so `load()` (which sets @State
-            // directly) never triggers a save → no reload loop. On a type change we RESET the params
-            // so a leftover value from the old type can't be written as the new type (e.g. keystroke
-            // "up" → shell "up", which would then EXECUTE `up`).
-            Picker("", selection: Binding(get: { kind }, set: { newKind in
+        VStack(alignment: .leading, spacing: 14) {
+            Picker(tr("Action"), selection: Binding(get: { kind }, set: { newKind in
+                guard newKind != kind else { return }
                 kind = newKind
                 resetParamsForKind()
-                // Persist immediately only for kinds that are already complete (None = remove, or a
-                // picker/brightness default). Text kinds start EMPTY — committing now would write a
-                // destructive removal; wait for the user to type (commit on submit / focus-loss).
-                if newKind == .none || build() != nil { commit() }
             })) {
                 Text(tr(Kind.none.rawValue)).tag(Kind.none)
                 Section(tr("Keys & media")) {
@@ -695,6 +465,10 @@ private struct ActionSlotEditor: View {
                     Text(tr(Kind.brightness.rawValue)).tag(Kind.brightness)
                 }
                 Section(tr("Apps & web")) {
+                    Text(tr(Kind.appWheel.rawValue)).tag(Kind.appWheel)
+                    Text(tr(Kind.fullscreen.rawValue)).tag(Kind.fullscreen)
+                    Text(tr(Kind.minimize.rawValue)).tag(Kind.minimize)
+                    Text(tr(Kind.closeWindow.rawValue)).tag(Kind.closeWindow)
                     Text(tr(Kind.launchApp.rawValue)).tag(Kind.launchApp)
                     Text(tr(Kind.openURL.rawValue)).tag(Kind.openURL)
                 }
@@ -710,53 +484,53 @@ private struct ActionSlotEditor: View {
                     Text(tr(Kind.space.rawValue)).tag(Kind.space)
                 }
             }
-            .labelsHidden().frame(width: 128)
+
             param
+            HStack {
+                Spacer()
+                Button(tr("Save"), action: commit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(kind != .none && build() == nil)
+            }
         }
         .onAppear(perform: load)
-        // Commit text fields when focus LEAVES (not only on Enter) — otherwise typing a value then
-        // clicking another row (which changes this editor's `.id` and discards its @State) loses it.
-        .onChange(of: focused) { isFocused in if !isFocused { commit() } }
     }
 
     @ViewBuilder private var param: some View {
         switch kind {
         case .none:
             Text(rf("Inherit or use default", "继承上级或默认操作")).foregroundStyle(.secondary).font(.system(size: 12))
-        case .fullscreen:
-            Text(tr("toggles the frontmost window")).foregroundStyle(.secondary).font(.system(size: 12))
-        case .minimize:
-            Text(tr("minimises the frontmost window")).foregroundStyle(.secondary).font(.system(size: 12))
-        case .closeWindow:
-            Text(tr("presses the window's red close button")).foregroundStyle(.secondary).font(.system(size: 12))
-        case .appWheel:
-            Text(tr("opens the radial launcher (settings.appWheel)")).foregroundStyle(.secondary).font(.system(size: 12))
-        case .keystroke, .repeatKey:
-            TextField("cmd+shift+t", text: $text).textFieldStyle(.roundedBorder).frame(width: 145)
-                .focused($focused).onSubmit(commit)
-        case .pushToTalk:
-            HStack(spacing: 8) {
-                TextField("cmd+shift+t", text: $text).textFieldStyle(.roundedBorder).frame(width: 145)
-                    .focused($focused).onSubmit(commit)
-                Text(tr("fires on press AND on release"))
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+        case .fullscreen, .minimize, .closeWindow, .appWheel:
+            EmptyView()
+        case .keystroke, .repeatKey, .pushToTalk:
+            HStack {
+                TextField("cmd+shift+t", text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commit)
+                KeyCapture(value: $text).frame(width: 112, height: 32)
+            }
+            if !text.isEmpty && KeyMap.parse(text) == nil {
+                Text(rf("Unknown key combination", "无法识别此快捷键")).foregroundStyle(.orange)
+            } else if kind == .pushToTalk {
+                Text(tr("fires on press AND on release")).font(.caption).foregroundStyle(.secondary)
             }
         case .shortcut:
-            TextField(rf("Shortcut name", "快捷指令名称"), text: $text).textFieldStyle(.roundedBorder).focused($focused).onSubmit(commit)
+            TextField(rf("Shortcut name", "快捷指令名称"), text: $text).textFieldStyle(.roundedBorder).onSubmit(commit)
         case .sequence:
-            TextField("cmd+c, cmd+v", text: $text).textFieldStyle(.roundedBorder).focused($focused).onSubmit(commit)
+            TextField("cmd+c, cmd+v", text: $text).textFieldStyle(.roundedBorder).onSubmit(commit)
+            if !text.isEmpty && build() == nil {
+                Text(rf("Enter up to 32 comma-separated shortcuts.", "用英文逗号分隔，最多 32 组快捷键。"))
+                    .font(.caption).foregroundStyle(.orange)
+            }
         case .shell:
-            TextField(rf("Shell command","Shell 命令"), text: $text).textFieldStyle(.roundedBorder).frame(width: 240)
-                .focused($focused).onSubmit(commit)
+            TextField(rf("Shell command", "Shell 命令"), text: $text).textFieldStyle(.roundedBorder).onSubmit(commit)
         case .applescript:
-            TextField(rf("AppleScript source","AppleScript 脚本"), text: $text).textFieldStyle(.roundedBorder).frame(width: 240)
-                .focused($focused).onSubmit(commit)
+            TextField(rf("AppleScript source", "AppleScript 脚本"), text: $text).textFieldStyle(.roundedBorder).onSubmit(commit)
         case .launchApp:
-            TextField(rf("App name","应用名称"), text: $text).textFieldStyle(.roundedBorder).frame(width: 200)
-                .focused($focused).onSubmit(commit)
+            TextField(rf("App name", "应用名称"), text: $text).textFieldStyle(.roundedBorder).onSubmit(commit)
         case .openURL:
-            TextField("https://…", text: $text).textFieldStyle(.roundedBorder).frame(width: 220)
-                .focused($focused).onSubmit(commit)
+            TextField("https://…", text: $text).textFieldStyle(.roundedBorder).onSubmit(commit)
         case .workflow:
             enumPicker(WorkflowIntent.allCases.map(\.rawValue))
         case .media:  enumPicker(["playpause","next","previous","volup","voldown","mute"])
@@ -769,22 +543,19 @@ private struct ActionSlotEditor: View {
                 Text(rf("Tap to toggle, hold to switch briefly", "轻按切换，按住临时启用"))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
+
         case .brightness:
-            HStack(spacing: 6) {
-                // Commit only when the drag ends (onEditingChanged → false), not on every tick —
-                // each commit is a file write + engine reload.
-                Slider(value: $value, in: 0...1, onEditingChanged: { editing in if !editing { commit() } })
-                    .frame(width: 130)
-                Text("\(Int(value*100))%").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            HStack {
+                Slider(value: $value, in: 0...1)
+                Text("\(Int(value * 100))%").monospacedDigit()
             }
         }
     }
 
     private func enumPicker(_ options: [String]) -> some View {
-        Picker("", selection: Binding(get: { pick }, set: { pick = $0; commit() })) {
+        Picker(tr(kind.rawValue), selection: $pick) {
             ForEach(options, id: \.self) { Text(tr($0)).tag($0) }
         }
-        .labelsHidden().frame(width: 130)
     }
 
     private func load() {
@@ -830,18 +601,20 @@ private struct ActionSlotEditor: View {
         }
     }
 
+
     private func commit() {
-        if kind == .sequence && !text.isEmpty && build() == nil { NSSound.beep(); return }
-        onChange(build())
+        let result = build()
+        guard kind == .none || result != nil else { NSSound.beep(); return }
+        onChange(result)
     }
 
     private func build() -> Action? {
         switch kind {
         case .none:        return nil
-        case .keystroke:   return text.isEmpty ? nil : .keystroke(keys: text)
+        case .keystroke:   return KeyMap.parse(text) == nil ? nil : .keystroke(keys: text)
         case .workflow:    return WorkflowIntent(rawValue: pick).map(Action.workflow)
-        case .pushToTalk:  return text.isEmpty ? nil : .pushToTalk(keys: text)
-        case .repeatKey:   return text.isEmpty ? nil : .repeatKey(keys: text, delay: repDelay, interval: repInterval)
+        case .pushToTalk:  return KeyMap.parse(text) == nil ? nil : .pushToTalk(keys: text)
+        case .repeatKey:   return KeyMap.parse(text) == nil ? nil : .repeatKey(keys: text, delay: repDelay, interval: repInterval)
         case .media:       return .media(key: pick.isEmpty ? "playpause" : pick)
         case .mouse:       return .mouse(op: pick.isEmpty ? "click" : pick)
         case .launchApp:   return text.isEmpty ? nil : .launch(app: text, url: altLaunch.isEmpty ? nil : altLaunch)
@@ -851,7 +624,7 @@ private struct ActionSlotEditor: View {
             url.queryItems = [URLQueryItem(name:"name",value:text)]
             return .launch(app:nil,url:url.string)
         case .sequence:
-            let keys = text.split(separator:",").map { $0.trimmingCharacters(in:.whitespaces) }
+            let keys = text.split(separator:",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in:.whitespaces) }
             guard !keys.isEmpty, keys.count <= 32, keys.allSatisfy({ KeyMap.parse($0) != nil }) else { return nil }
             return .shell(command: "# RemoteFlow keys: " + keys.joined(separator:","))
         case .shell:       return text.isEmpty ? nil : .shell(command: text)
@@ -868,16 +641,100 @@ private struct ActionSlotEditor: View {
     }
 }
 
-/// Headless renderer for the Layout tab — used by `HyperVibe --snapshot-layout <path>` so the UI
-/// can be captured without a visible window or any UI-scripting permissions. macOS 13+ ImageRenderer.
+/// Records a single combination only while this button is first responder.
+private struct KeyCapture: NSViewRepresentable {
+    @Binding var value: String
+
+    func makeNSView(context: Context) -> CaptureButton {
+        let button = CaptureButton(frame: .zero)
+        button.bezelStyle = .rounded
+        button.target = button
+        button.action = #selector(CaptureButton.toggle)
+        button.setAccessibilityIdentifier("mapping.record")
+        button.refresh()
+        return button
+    }
+
+    func updateNSView(_ button: CaptureButton, context: Context) {
+        button.assign = { value = $0 }
+    }
+
+    final class CaptureButton: NSButton {
+        var assign: ((String) -> Void)?
+        private var recording = false
+        override var acceptsFirstResponder: Bool { true }
+
+        func refresh() {
+            title = recording ? rf("Press keys…", "请按键…") : rf("Record", "录制")
+            toolTip = rf("Press Esc to cancel", "按 Esc 取消")
+        }
+
+        @objc func toggle() {
+            guard let window, window.makeFirstResponder(self) else { return }
+            recording.toggle()
+            refresh()
+        }
+
+        override func resignFirstResponder() -> Bool {
+            recording = false
+            refresh()
+            return super.resignFirstResponder()
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if recording, window?.firstResponder === self, event.type == .keyDown {
+                record(event)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        }
+
+        override func keyDown(with event: NSEvent) {
+            if recording { record(event) } else { super.keyDown(with: event) }
+        }
+
+        private func record(_ event: NSEvent) {
+            if event.isARepeat { return }
+            if event.keyCode == 53 {
+                recording = false
+                refresh()
+                return
+            }
+            guard let key = Self.names[event.keyCode] else { NSSound.beep(); return }
+            var tokens = [String]()
+            let flags = event.modifierFlags
+            if flags.contains(.control) { tokens.append("ctrl") }
+            if flags.contains(.option) { tokens.append("opt") }
+            if flags.contains(.shift) { tokens.append("shift") }
+            if flags.contains(.command) { tokens.append("cmd") }
+            tokens.append(key)
+            recording = false
+            refresh()
+            assign?(tokens.joined(separator: "+"))
+        }
+
+        // Use the same physical key codes as KeyMap, independent of the input language.
+        private static let names: [UInt16: String] = {
+            var names = [UInt16: String]()
+            let symbols = "abcdefghijklmnopqrstuvwxyz0123456789[]-=`;'/.,\\"
+            let special = ["up", "down", "left", "right", "return", "space", "tab",
+                           "delete", "home", "end", "pageup", "pagedown"]
+            for token in special + symbols.map({ String($0) }) {
+                if let code = KeyMap.parse(token)?.mainKey { names[code] = token }
+            }
+            return names
+        }()
+    }
+}
+
 @MainActor
 enum LayoutSnapshot {
     static func renderAndExit(to path: String) {
         let config = ConfigStore.loadConfig()
         let renderer = ImageRenderer(
-            content: LayoutView(config: config, scrolls: false)   // read-only render (Pickers don't draw offscreen)
-                .frame(width: 900)
-                .background(Color(nsColor: .windowBackgroundColor))
+            content: LayoutView(config: config)
+                .frame(width: 352, height: 704)
+                .background(Color(hex: 0x0B0C0E))
         )
         renderer.scale = 2.0
         guard let image = renderer.nsImage,

@@ -1,10 +1,3 @@
-//
-//  SettingsView.swift
-//  HyperVibe (settings UI)
-//
-//  Minimal, Apple-style settings window. Every value applies live and persists.
-//
-
 import SwiftUI
 
 struct SettingsView: View {
@@ -17,12 +10,16 @@ struct SettingsView: View {
         self.device = model.device
     }
 
-    /// Mirrors the real SMAppService registration — never assume the toggle succeeded.
+    /// Read the SMAppService registration after each change.
     @State private var launchAtLogin = LaunchAtLogin.state.isOn
     @State private var launchAtLoginError: String?
 
-    private enum Tab: String, CaseIterable { case layout = "Controls", wheel = "Wheel", tuning = "Tuning" }
-    @State private var tab: Tab = .layout
+    private enum Panel: String, Identifiable {
+        case wheel, tuning
+        var id: String { rawValue }
+    }
+    @State private var panel: Panel?
+    @State private var learning = false
     @State private var setup = !FileManager.default.fileExists(atPath: ConfigStore.path.path)
     @State private var problem: String?
     @AppStorage("autoSend") private var autoSend = false
@@ -42,153 +39,179 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if setup {
-                VStack(spacing: 18) {
-                    Image(systemName: "appletvremote.gen4").font(.system(size: 54))
-                    Text(rf("Set up your remote", "设置遥控器")).font(.title)
-                    if let url = Bundle.main.url(forResource: "wheel", withExtension: "jsonc") {
-                        Button(rf("Use recommended controls", "使用推荐配置")) { start(url) }.buttonStyle(.borderedProminent)
+        GeometryReader { bounds in
+            let scale = min(1, (bounds.size.height - 68) / 628)
+            ZStack {
+                RadialGradient(colors: [Color(hex: 0x34393E), Color(hex: 0x1E2125), Color(hex: 0x0B0C0E)],
+                               center: UnitPoint(x: 0.45, y: 0.54), startRadius: 0, endRadius: 300)
+                if setup {
+                    RemoteView(highlightedKey: .constant(nil))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .disabled(true)
+                        .scaleEffect(scale)
+                    welcome
+                } else if let config = model.config {
+                    LayoutView(config: config, onSave: save, learning: $learning, openWheel: { present(.wheel) })
+                        .frame(width: 184, height: 628)
+                        .scaleEffect(scale)
+                    moreMenu
+                        .frame(width: 32, height: 30)
+                        .padding(.top, 7).padding(.trailing, 9)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    if learning {
+                        Button(rf("Press a button or click to cancel", "按下实体键，点此取消")) { learning = false }
+                            .buttonStyle(.plain)
+                            .padding(.vertical, 6).padding(.horizontal, 12)
+                            .background(.regularMaterial, in: Capsule())
+                            .keyboardShortcut(.cancelAction)
+                            .padding(.bottom, 9)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
                     }
-                    Button(rf("Start with no bindings", "从空白配置开始")) { start(nil) }
-                    if FileManager.default.fileExists(atPath: legacy.path) {
-                        Button(rf("Copy my HyperVibe settings", "复制原 HyperVibe 配置")) { start(legacy) }
-                        Text(rf("Only import trusted settings. They may run scripts.", "请只导入可信配置，其中可能包含脚本。")).foregroundStyle(.secondary)
-                    }
-                    if let problem { Text(problem).foregroundStyle(.red) }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-            if let problem { Text(problem).foregroundStyle(.red) }
-            tabPicker
-            Divider()
-            switch tab {
-            case .tuning:
-                Form {
-                    deviceSection
-                    cursorSection
-                    accelerationSection
-                    clickSection
-                    circularSection
-                    buttonsSection
-                    Section {
-                        Toggle(rf("Send after Typeless dictation", "Typeless 听写后自动发送"), isOn: $autoSend)
-                    } footer: {
-                        Text(rf("Presses Return in a recognized Codex input after a remote dictation paste.", "遥控听写内容粘贴到已识别的 Codex 输入框后，自动按回车。"))
-                    }
-                    startupSection
-                    footerSection
+                } else {
+                    ProgressView(tr("Loading config…"))
                 }
-                .formStyle(.grouped)
+            }
+            .frame(width: bounds.size.width, height: bounds.size.height)
+        }
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
+        .sheet(item: $panel) { page in
+            switch page {
             case .wheel:
                 if let config = model.config {
                     AppWheelSettingsView(items: config.settings.appWheel) { items in
                         model.config = try ConfigStore.saveAppWheel(items)
                     }
-                } else {
-                    Text(tr("Configuration unavailable. Try again later.")).padding()
                 }
-            case .layout:
-                if let config = model.config {
-                    LayoutView(config: config, onSave: { newConfig in
-                        // Atomic, validated write → hot-reloads → refreshes model.config. A failed
-                        // write (invalid config / permissions) leaves the old file intact; log it.
-                        do { try ConfigStore.save(newConfig); model.config = newConfig }
-                        catch { problem = error.localizedDescription }
-                    })
-                } else {
-                    Spacer()
-                    Text(tr("Loading config…")).foregroundStyle(.secondary)
-                    Spacer()
-                }
+            case .tuning:
+                tuning
             }
         }
+        .alert(rf("Couldn’t save settings", "无法保存设置"),
+               isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+            Button(rf("OK", "好")) { problem = nil }
+        } message: {
+            Text(problem ?? "")
         }
-        // Flexible height (not fixed) so the window can be shrunk to fit smaller displays — the
-        // inner ScrollView/Form then scroll instead of the content being clipped.
-        .frame(width: setup ? 550 : tab == .layout ? 1080 : (tab == .wheel ? 680 : 452))
-        .frame(minHeight: 480, idealHeight: setup ? 480 : 770, maxHeight: .infinity)
-        .animation(.easeInOut(duration: 0.2), value: tab)
-        // Polling start/stop lives in SettingsWindowController — `.onDisappear` never fires for
-        // this window (it is cached and only ordered out). Refresh on appear so reopening shows
-        // current values immediately, and re-read the login-item registration, which the user may
-        // have changed in System Settings → Login Items while the window was closed.
-        .onAppear {
-            device.refresh()
-            launchAtLogin = LaunchAtLogin.state.isOn
-        }
-        // The remote can connect/disconnect while the window is open; refresh so battery and the
-        // interface map do not go stale.
         .onChange(of: model.connected) { _ in device.refresh() }
     }
 
-    // MARK: - Tab switcher
-
-    private var tabPicker: some View {
-        Picker("", selection: $tab) {
-            ForEach(Tab.allCases, id: \.self) { Text(tr($0.rawValue)).tag($0) }
+    private func save(_ newConfig: Config) {
+        do {
+            try ConfigStore.save(newConfig)
+            model.config = newConfig
+        } catch {
+            problem = error.localizedDescription
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .padding(.horizontal, 22).padding(.vertical, 10)
-        .background(.bar)
     }
 
-    // MARK: - Header
-
-    private var header: some View {
-        HStack(spacing: 14) {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(LinearGradient(colors: [Color.accentColor, Color.accentColor.opacity(0.68)],
-                                     startPoint: .top, endPoint: .bottom))
-                .frame(width: 50, height: 50)
-                .overlay(
-                    Image(systemName: "appletvremote.gen4.fill")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(.white)
-                )
-                .shadow(color: Color.accentColor.opacity(0.35), radius: 7, y: 3)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("RemoteFlow").font(.system(size: 19, weight: .semibold))
-                Text("Siri Remote")
-                    .font(.system(size: 12)).foregroundStyle(.secondary)
-            }
-            Spacer()
-            statusPill
+    private func present(_ page: Panel) {
+        learning = false
+        if page == .tuning {
+            device.refresh()
+            launchAtLogin = LaunchAtLogin.state.isOn
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 18)
-        .background(.bar)
+        panel = page
     }
 
-    private var statusPill: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(model.connected ? Color.green : Color.secondary.opacity(0.45))
-                .frame(width: 7, height: 7)
-            Text(model.connected ? tr("Connected") : tr("Waiting"))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize()
-            if model.connected, let pct = device.battery {
-                Divider().frame(height: 9)
-                Image(systemName: batterySymbol(pct))
-                    .font(.system(size: 11))
-                    .foregroundStyle(batteryTint(pct))
-                Text("\(pct)%")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize()
+    private var moreMenu: some View {
+        Menu {
+            Button {
+                learning.toggle()
+            } label: {
+                Label(learning ? rf("Cancel learning", "取消识别") : rf("Learn buttons", "识别遥控器按键"),
+                      systemImage: "appletvremote.gen4")
+            }
+            Button { present(.wheel) } label: {
+                Label(tr("Wheel"), systemImage: "circle.hexagongrid")
+            }
+            Divider()
+            Button { present(.tuning) } label: {
+                Label(tr("Tuning"), systemImage: "slider.horizontal.3")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color(hex: 0xBCC1C7))
+                .frame(width: 32, height: 30)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .accessibilityIdentifier("remote.more")
+        .fixedSize()
+        .accessibilityLabel(rf("More", "更多"))
+        .help(rf("Learn buttons, wheel and tuning", "识别按键、轮盘与调校"))
+    }
+
+    private var welcome: some View {
+        let migrate = FileManager.default.fileExists(atPath: legacy.path)
+        return VStack(spacing: 14) {
+            Text("RemoteFlow").font(.system(size: 23, weight: .semibold))
+            Text(rf("Click a button to customize it.", "点按遥控器上的按键即可自定义。"))
+                .foregroundStyle(Color(hex: 0xB7BCC2))
+                .padding(.bottom, 12)
+            if let url = Bundle.main.url(forResource: "wheel", withExtension: "jsonc") {
+                setupButton(rf("Use recommended controls", "使用推荐配置"), primary: true) { start(url) }
+            }
+            setupButton(rf("Start with no bindings", "从空白配置开始")) { start(nil) }
+            if migrate {
+                Button(rf("Copy my HyperVibe settings", "复制原 HyperVibe 配置")) { start(legacy) }
+                    .buttonStyle(.link)
+                Text(rf("Only import trusted settings. They may run scripts.", "请只导入可信配置，其中可能包含脚本。"))
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Capsule().fill(.quaternary))
-        .animation(.easeInOut(duration: 0.2), value: device.battery)
+        .padding(.horizontal, 28)
+        .padding(.bottom, migrate ? 28 : 52)
+        .padding(.top, 146)
+        .frame(maxWidth: .infinity)
+        .background(LinearGradient(stops: [.init(color: Color(hex: 0x141517, opacity: 0), location: 0),
+                                           .init(color: Color(hex: 0x141517, opacity: 0.97), location: 0.36),
+                                           .init(color: Color(hex: 0x141517), location: 0.68)],
+                                   startPoint: .top, endPoint: .bottom))
+        .frame(maxHeight: .infinity, alignment: .bottom)
+    }
+
+    private func setupButton(_ title: String, primary: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: primary ? .semibold : .medium))
+                .foregroundStyle(primary ? Color(hex: 0x141517) : .white)
+                .frame(width: 232, height: 38)
+                .background(primary ? Color(hex: 0xF5F6F8) : .white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var tuning: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(tr("Tuning")).font(.title2.bold())
+                Spacer()
+                Button(rf("Done", "完成")) { panel = nil }.keyboardShortcut(.defaultAction)
+            }.padding(.horizontal, 22).padding(.vertical, 16)
+            Form {
+                deviceSection
+                cursorSection
+                accelerationSection
+                clickSection
+                circularSection
+                buttonsSection
+                Section {
+                    Toggle(rf("Send after Typeless dictation", "Typeless 听写后自动发送"), isOn: $autoSend)
+                } footer: {
+                    Text(rf("Presses Return in a recognized Codex input after a remote dictation paste.", "遥控听写内容粘贴到已识别的 Codex 输入框后，自动按回车。"))
+                }
+                startupSection
+                footerSection
+            }
+            .formStyle(.grouped)
+        }
+        .frame(width: 490, height: 540)
     }
 
     private func batterySymbol(_ pct: Int) -> String {
@@ -257,7 +280,7 @@ struct SettingsView: View {
                                         .frame(width: 92, alignment: .leading)
                                     Text(i.label).font(.system(size: 11))
                                     Spacer()
-                                    Text("in \(i.maxInput) · feat \(i.maxFeature)")
+                                    Text("in \(i.maxInput) / feat \(i.maxFeature)")
                                         .font(.system(size: 10, design: .monospaced))
                                         .foregroundStyle(.tertiary)
                                 }
@@ -313,7 +336,7 @@ struct SettingsView: View {
         } header: {
             Text(tr("Cursor"))
         } footer: {
-            Text(rf("Higher steadiness ignores finger jitter, so it's easier to hold still and click. Find cursor on shake flashes a ring around the pointer when you rapidly shake it back and forth.\n\nFocus app under cursor makes shortcuts land where you're pointing: rest the cursor on another display and the app there becomes frontmost. Only apps already covering that whole display, fullscreen or maximised — raising one of those changes nothing you can see, while doing this to overlapping windows would reshuffle them as the pointer crossed.", "提高稳定性可减少手指抖动。晃动可定位指针，悬停聚焦适用于占满另一块屏幕的应用。"))
+            Text(rf("Increase steadiness to filter small finger movements. Shake the remote to locate the pointer.\n\nFocus app under cursor brings a full-screen or maximized app to the front when you point at it on another display.", "提高稳定性可减少手指抖动。晃动可定位指针，悬停聚焦适用于占满另一块屏幕的应用。"))
         }
     }
 
@@ -338,7 +361,7 @@ struct SettingsView: View {
         } header: {
             Text(tr("Pointer Acceleration"))
         } footer: {
-            Text(rf("Slow finger motion moves the cursor less (precision); fast motion moves it more (reach), scaling on top of Speed. The two thresholds mark where the slow and fast ends kick in — below the slow threshold the factor is the slow-move factor, above the fast threshold it's the fast-move factor, smooth between.", "轻移手指可精确定位，快速滑动可跨越更远距离。"))
+            Text(rf("Move slowly for precision or quickly to cover more distance. The speed increases gradually between the two thresholds.", "轻移手指可精确定位，快速滑动可跨越更远距离。"))
         }
     }
 
@@ -403,7 +426,7 @@ struct SettingsView: View {
                        minIcon: "tortoise.fill", maxIcon: "hare.fill",
                        display: { String(format: "%.2f", $0) })
 
-                // Velocity gain — shown as a curve, because four numbers do not tell you what the
+                // Show velocity gain as a curve, because four numbers do not tell you what the
                 // wheel will feel like, and the shape does.
                 VStack(alignment: .leading, spacing: 10) {
                     rowLabel(tr("Speed response"), "chart.xyaxis.line")
@@ -435,7 +458,7 @@ struct SettingsView: View {
         } header: {
             Text(tr("Circular Scroll"))
         } footer: {
-            Text(rf("Circle a finger on the pad's outer ring to scroll — like a click wheel.", "沿触控板外环滑动即可滚动。"))
+            Text(rf("Slide a finger around the outer ring to scroll.", "沿触控板外环滑动即可滚动。"))
         }
         .animation(.easeInOut(duration: 0.22), value: model.tune.circularEnabled)
     }

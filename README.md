@@ -39,12 +39,12 @@ The wheel in [codex-siri-remote](https://github.com/luobosibing2/codex-siri-remo
 
 - **Leave the pointer where it is.** Touch a sector, lift your thumb, then press the center to confirm. The selection stays put. Press Back to cancel.
 - **Put Notes, GitHub and ⌘A on one wheel.** Open an app, visit a website or send a shortcut to the active window. Choose and reorder the items in **Wheel**.
-- **Press the button you want to change.** Turn on **Learn buttons** to jump to its settings. Make Play/Pause select all in Notes and advance a slide in Keynote.
+- **Press the button you want to change.** Click the onscreen button, or choose **… → Learn buttons** and press the physical key. Make Play/Pause select all in Notes and advance a slide in Keynote.
 - **Run several steps with one press.** Assign a macOS Shortcut by name, or enter up to 32 keystrokes under **Key sequence**. Try `cmd+a, cmd+c` to select and copy the text in a document.
 
 <p align="center">
-  <img src="docs/images/controls-en.webp" width="660" alt="RemoteFlow Controls with app profiles on the left, clickable remote in the middle and button actions on the right"><br>
-  <sub>The beta’s Controls screen with a blank profile. The film illustrates a custom setup.</sub>
+  <img src="docs/images/controls-en.webp" width="520" alt="RemoteFlow on macOS. Play/Pause is highlighted and its popover shows ⌘A for a single tap."><br>
+  <sub>Play/Pause mapped to Select All. The recommended layout starts with Return.</sub>
 </p>
 
 ## How to use
@@ -58,9 +58,11 @@ The wheel in [codex-siri-remote](https://github.com/luobosibing2/codex-siri-remo
 
 ### Try the setup in the film
 
-1. Open **Controls → Add** and choose Notes. Unchanged buttons inherit the **Global** profile.
-2. Click **Play / Pause** on the onscreen remote, or turn on **Learn buttons** and press it on the physical remote. Set **Tap** to **Keystroke**, type `cmd+a` and press Return. Try it in a note.
-3. In **Wheel**, keep Notes and add **Website** (`https://github.com`) and **Keyboard shortcut** (`cmd+a`). With the recommended layout, press **TV** to open the wheel. When the wheel is closed, slide around the ring to scroll.
+1. Click **Play / Pause** on the onscreen remote. Leave **All apps** selected, or choose **Add…** from that menu to make a profile for Notes. Unchanged buttons inherit the global settings.
+2. Choose **Tap → Keystroke**. Click **Record** and press ⌘A, or type `cmd+a`. Click **Save** and try it in a note.
+3. Click **TV → Edit wheel**. Keep Notes and add **Website** (`https://github.com`) and **Keyboard shortcut** (`cmd+a`). With the recommended layout, press **TV** on the remote to open the wheel. When the wheel is closed, slide around the ring to scroll.
+
+The **…** menu also opens **Wheel** and **Tuning**. Select the center button for swipe gestures, or **More gestures** on a button for triple taps and longer holds.
 
 <details>
 <summary>Recommended buttons and configuration</summary>
