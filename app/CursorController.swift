@@ -21,24 +21,53 @@ enum ContinuousScrollPhase: Int64 {
 }
 
 class CursorController {
-    var isDragging: Bool = false
+    /// Magic user-data tag stamped on RemoteFlow's synthetic pointer events ("RFLW") so the
+    /// global physical-mouse monitor never mistakes our own events for a Magic Trackpad move.
+    static let syntheticEventTag: Int64 = 0x52464C57
+
+    private var storedIsDragging: Bool = false
+    var isDragging: Bool {
+        get {
+            movementLock.lock()
+            defer { movementLock.unlock() }
+            return storedIsDragging
+        }
+        set {
+            movementLock.lock()
+            storedIsDragging = newValue
+            movementLock.unlock()
+        }
+    }
     var isClickActive: Bool = false
 
     // Sub-pixel accumulator: a slow, precise move can be <1px/frame; accumulate the fraction so it
-    // adds up to whole-pixel steps (true ~1px control) instead of being lost to rounding. The delta
-    // passed in is already fully speed/accel-scaled by TouchHandler — no extra scaling here.
+    // adds up to whole-pixel steps (true ~1px control) instead of being lost to rounding. Guarded
+    // by `movementLock` because relative moves (69Hz touch thread), AX snaps (axQueue), and Wheel
+    // warps (main thread) all share cursor state.
+    private let movementLock = NSLock()
     private var accumX: CGFloat = 0
     private var accumY: CGFloat = 0
 
     /// Reset the sub-pixel accumulator (call at the start of each touch so a stale fraction from the
     /// previous gesture doesn't carry over).
-    func resetMoveAccumulator() { accumX = 0; accumY = 0 }
+    func resetMoveAccumulator() {
+        movementLock.lock()
+        accumX = 0
+        accumY = 0
+        movementLock.unlock()
+    }
 
-    // Cached display rects, in the same global top-left-origin space as event locations. Read from
-    // the multitouch callback thread, refreshed on the main thread when displays change.
-    private let displayLock = NSLock()
+    // Cached display rects, in the same global top-left-origin space as event locations. Guarded
+    // by `movementLock` so display cache replacement is serialized with clamping and warping.
     private var displayBounds: [CGRect] = []
     private var screenObserver: NSObjectProtocol?
+
+    /// Thread-safe snapshot of cached active display bounds (global Quartz top-left coordinates).
+    var activeDisplayRects: [CGRect] {
+        movementLock.lock()
+        defer { movementLock.unlock() }
+        return displayBounds
+    }
 
     init() {
         refreshDisplayBounds()
@@ -56,9 +85,9 @@ class CursorController {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return }
         let rects = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
-        displayLock.lock()
+        movementLock.lock()
         displayBounds = Array(rects)
-        displayLock.unlock()
+        movementLock.unlock()
     }
 
     /// Keep a move target on a real display.
@@ -74,10 +103,9 @@ class CursorController {
     /// between monitors normally. A target on no display at all is either handed to a neighbour
     /// (see `crossToNeighbour`) or, if there is nothing that way, clamped back into the display the
     /// cursor is on.
-    private func clampToDisplays(_ target: CGPoint, from current: CGPoint) -> CGPoint {
-        displayLock.lock()
+    /// Caller must hold `movementLock`.
+    private func clampToDisplaysLocked(_ target: CGPoint, from current: CGPoint) -> CGPoint {
         let rects = displayBounds
-        displayLock.unlock()
         guard !rects.isEmpty else { return target }
         if rects.contains(where: { $0.contains(target) }) { return target }
 
@@ -149,23 +177,68 @@ class CursorController {
     /// posts the move via CoreGraphics only, so it can run directly on the multitouch callback
     /// thread with NO main-thread hop (that hop was the main source of cursor stutter). Sub-pixel
     /// deltas accumulate into whole-pixel steps, and `clampToDisplays` keeps the target on-screen.
-    func moveCursor(deltaX: CGFloat, deltaY: CGFloat) {
+    @discardableResult
+    func moveCursor(deltaX: CGFloat, deltaY: CGFloat) -> CGPoint? {
+        movementLock.lock()
+        defer { movementLock.unlock() }
         accumX += deltaX
         accumY += deltaY
         let moveX = accumX.rounded(.towardZero)
         let moveY = accumY.rounded(.towardZero)
-        guard moveX != 0 || moveY != 0 else { return }
+        guard moveX != 0 || moveY != 0 else { return nil }
         accumX -= moveX
         accumY -= moveY
 
         // Current position in global Quartz coords (top-left origin).
         let pos = CGEvent(source: nil)?.location ?? .zero
-        let target = clampToDisplays(CGPoint(x: pos.x + moveX, y: pos.y + moveY), from: pos)
+        let target = clampToDisplaysLocked(CGPoint(x: pos.x + moveX, y: pos.y + moveY), from: pos)
 
-        let eventType: CGEventType = isDragging ? .leftMouseDragged : .mouseMoved
+        let eventType: CGEventType = storedIsDragging ? .leftMouseDragged : .mouseMoved
         guard let event = CGEvent(mouseEventSource: nil, mouseType: eventType,
-                                  mouseCursorPosition: target, mouseButton: .left) else { return }
+                                  mouseCursorPosition: target, mouseButton: .left) else { return nil }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         event.post(tap: .cghidEventTap)
+        return target
+    }
+
+    /// Warp the pointer directly to a global Quartz screen point (top-left origin), clamped to
+    /// active displays, and emit a synthetic mouseMoved event so the target app updates hover.
+    @discardableResult
+    func moveCursorTo(_ point: CGPoint) -> CGPoint? {
+        movementLock.lock()
+        defer { movementLock.unlock() }
+        let current = CGEvent(source: nil)?.location ?? point
+        let target = clampToDisplaysLocked(point, from: current)
+        guard CGWarpMouseCursorPosition(target) == .success else { return nil }
+        accumX = 0
+        accumY = 0
+        if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                               mouseCursorPosition: target, mouseButton: .left) {
+            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            event.post(tap: .cghidEventTap)
+        }
+        return target
+    }
+
+    /// Warps the pointer to `point` (clamped to current active displays) only if the clamped
+    /// destination stays inside `expectedRect` and CoreGraphics accepts the warp. Returns `nil`
+    /// without moving if display geometry shifted or the warp fails.
+    @discardableResult
+    func moveCursorTo(_ point: CGPoint, keepingInside expectedRect: CGRect) -> CGPoint? {
+        movementLock.lock()
+        defer { movementLock.unlock() }
+        let current = CGEvent(source: nil)?.location ?? point
+        let target = clampToDisplaysLocked(point, from: current)
+        guard expectedRect.contains(target) else { return nil }
+        guard CGWarpMouseCursorPosition(target) == .success else { return nil }
+        accumX = 0
+        accumY = 0
+        if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                               mouseCursorPosition: target, mouseButton: .left) {
+            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            event.post(tap: .cghidEventTap)
+        }
+        return target
     }
 
     func performClick() {
@@ -186,6 +259,7 @@ class CursorController {
             return
         }
         downEvent.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+        downEvent.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         downEvent.post(tap: CGEventTapLocation.cghidEventTap)
 
         // Small delay
@@ -196,6 +270,7 @@ class CursorController {
             return
         }
         upEvent.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+        upEvent.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         upEvent.post(tap: CGEventTapLocation.cghidEventTap)
     }
 
@@ -204,6 +279,7 @@ class CursorController {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: currentPosition, mouseButton: .left) else {
             return
         }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         event.post(tap: CGEventTapLocation.cghidEventTap)
     }
 
@@ -212,6 +288,7 @@ class CursorController {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: currentPosition, mouseButton: .left) else {
             return
         }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         event.post(tap: CGEventTapLocation.cghidEventTap)
     }
 
@@ -220,6 +297,7 @@ class CursorController {
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) else {
             return
         }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         event.post(tap: CGEventTapLocation.cghidEventTap)
     }
 
@@ -235,6 +313,7 @@ class CursorController {
         ) else {
             return
         }
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
         event.setIntegerValueField(

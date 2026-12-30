@@ -81,6 +81,8 @@ class TouchHandler {
     private var appWheelGeneration = 0
     /// Set at startup; invoked on main only for the still-open wheel's single-finger frames.
     var onAppWheelTouch: ((CGPoint) -> Void)?
+    /// Optional iPad-style morphing pointer & sticky magnetic button controller.
+    var morphingPointer: MorphingPointerController?
     private var lastTouchTime: UInt64 = 0
     private var touchStartTime: UInt64 = 0
     private var touchStartPosition: CGPoint = .zero
@@ -400,7 +402,20 @@ class TouchHandler {
     /// `--dump-touches`: log every MTTouch field, to find out which the remote actually populates.
     /// We only ever read `normalizedVector.position` and `zTotal`; the struct carries more.
     /// Set to observe raw touch frames (the touch-monitor window). Called on the MAIN thread.
-    var onRawTouch: (([TouchSnapshot]) -> Void)?
+    /// Synchronized by `touchStateLock` so opening/closing the monitor never races with 69Hz input.
+    private var storedOnRawTouch: (([TouchSnapshot]) -> Void)?
+    var onRawTouch: (([TouchSnapshot]) -> Void)? {
+        get {
+            touchStateLock.lock()
+            defer { touchStateLock.unlock() }
+            return storedOnRawTouch
+        }
+        set {
+            touchStateLock.lock()
+            storedOnRawTouch = newValue
+            touchStateLock.unlock()
+        }
+    }
 
     private let dumpTouches = CommandLine.arguments.contains("--dump-touches")
     private static var dumpCount = 0
@@ -420,7 +435,7 @@ class TouchHandler {
         touchStateLock.lock()
         defer { touchStateLock.unlock() }
         // Live monitor tap: every frame, verbatim, for the touch-monitor window. Nil in normal use.
-        if let sink = onRawTouch, let touches = touches {
+        if let sink = storedOnRawTouch, let touches = touches {
             let snaps = (0..<count).map { TouchSnapshot(touches[$0]) }
             DispatchQueue.main.async { sink(snaps) }
         }
@@ -597,7 +612,11 @@ class TouchHandler {
             // Circular scroll (outer ring) preempts the cursor once rotation passes threshold.
             if circularConfig.enabled && circularEligible {
                 let radians = circularDetector.feed(x: Double(currentPos.x), y: Double(currentPos.y))
-                if radians != 0 { circularActive = true; didScroll = true }
+                if radians != 0 {
+                    if !circularActive { morphingPointer?.setScrolling(true) }
+                    circularActive = true
+                    didScroll = true
+                }
                 if circularActive {
                     // Velocity-based gain, the same idea as the cursor's pointer acceleration:
                     // circle slowly and the wheel stays slow and precise, circle fast and it covers
@@ -676,6 +695,11 @@ class TouchHandler {
             moveCursor(deltaX: deltaX, deltaY: deltaY, elapsed: timestamp - previous.timestamp)
         } else if activeTouchCount == 2 && lastTouchCount == 2 {
             // Two fingers: always scroll regardless of mode
+            let scrollX = Int32(-deltaX * scrollScale)
+            let scrollY = Int32(deltaY * scrollScale)
+            if scrollX != 0 || scrollY != 0 || hypot(deltaX, deltaY) > 0.004 {
+                morphingPointer?.setScrolling(true)
+            }
             performScroll(deltaX: deltaX, deltaY: deltaY)
             if hypot(deltaX, deltaY) > 0.004 { didScroll = true }
         }
@@ -700,6 +724,7 @@ class TouchHandler {
         appWheelOpen = isOpen
         if lastTouchCount > 0 { wheelOwnsContact = true }
         endCircularScrollGestureIfNeeded()
+        if isOpen { morphingPointer?.clearLockOnly() }
         circularActive = false
         circularEligible = false
         didScroll = false
@@ -707,6 +732,7 @@ class TouchHandler {
     }
 
     private func handleTouchEnd() {
+        morphingPointer?.noteTouchUp()
         guard let last = touchAnchor?.position, !appWheelOpen, !wheelOwnsContact else { return }
 
         // Hard rule: if this touch scrolled (circular ring or two-finger), it is ONLY a scroll —
@@ -734,9 +760,12 @@ class TouchHandler {
         // A two-finger drag scrolled and was already handled by the didScroll lock above.
         if sessionMaxFingers >= 2 {
             if duration < tapMaxDuration, movement < tapMaxDistance {
+                morphingPointer?.beginTapClick()
                 DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    defer { self.morphingPointer?.endTapClick() }
                     guard !RemoteInputHandler.isAppWheelOpen else { return }
-                    self?.onTwoFingerTap?()
+                    self.onTwoFingerTap?()
                 }
             }
             return
@@ -754,8 +783,11 @@ class TouchHandler {
         }
 
         if duration < tapMaxDuration && movement < tapMaxDistance {
+            morphingPointer?.beginTapClick()
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, !RemoteInputHandler.isAppWheelOpen else { return }
+                guard let self = self else { return }
+                defer { self.morphingPointer?.endTapClick() }
+                guard !RemoteInputHandler.isAppWheelOpen else { return }
                 self.cursorController.performClick()
             }
         }
@@ -783,7 +815,11 @@ class TouchHandler {
         // Post directly on the multitouch callback thread — CursorController.moveCursor is
         // CoreGraphics-only and thread-safe, so there is NO main-thread hop (that per-frame
         // `DispatchQueue.main.sync` was the main source of cursor stutter).
-        cursorController.moveCursor(deltaX: scaledX, deltaY: scaledY)
+        if let pointer = morphingPointer {
+            pointer.handleRemoteMoveDelta(deltaX: scaledX, deltaY: scaledY)
+        } else {
+            cursorController.moveCursor(deltaX: scaledX, deltaY: scaledY)
+        }
     }
     
     /// Shake detector: count horizontal sign reversals of brisk motion; fire `onShake` when
@@ -844,6 +880,7 @@ class TouchHandler {
     }
 
     private func endCircularScrollGestureIfNeeded() {
+        morphingPointer?.setScrolling(false)
         scrollRemainder = 0
         rotationTotal = 0
         scrollEmitted = 0

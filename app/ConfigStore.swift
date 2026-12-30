@@ -42,13 +42,28 @@ enum ConfigStore {
     /// The ConfigFileWatcher WILL fire after this write and hot-reload — but it reloads the exact
     /// same values, and nothing in the reload path (`SiriRemoteApp`'s watcher closure) writes the
     /// file, so there is no save→reload→save loop.
-    enum SaveError: Error { case existingFileUnparseable }
+    enum SaveError: LocalizedError {
+        case existingFileUnparseable
+        case fileModifiedExternally
 
-    static func save(_ config: Config) throws {
+        var errorDescription: String? {
+            switch self {
+            case .existingFileUnparseable:
+                return rf("The config file on disk has a syntax error. Fix it before saving from Settings.",
+                          "磁盘上的配置文件存在语法错误，请先修复后再在设置中保存。")
+            case .fileModifiedExternally:
+                return rf("The config file was modified externally. Your view has been refreshed; please apply your edit again.",
+                          "配置文件已被外部修改，视图已刷新，请重新应用本次更改。")
+            }
+        }
+    }
+
+    @discardableResult
+    static func save(_ config: Config) throws -> Config {
         let text = try ConfigWriter.serialize(config)
         // Guard 1: never write a config the loader would reject (would drop the app to the empty
         // fallback while a broken file sits on disk).
-        _ = try ConfigLoader.load(text)
+        let canonical = try ConfigLoader.load(text)
         // Guard 2 (data-loss): if the file on disk currently exists but does NOT parse — e.g. a
         // hand-edit typo the app is temporarily running the empty fallback for — REFUSE to overwrite
         // it. The user's real modes/bindings are still in that file; a UI write (built from the
@@ -62,6 +77,7 @@ enum ConfigStore {
             try? existing.write(to: path.appendingPathExtension("bak"))
         }
         try text.write(to: path, atomically: true, encoding: .utf8)
+        return canonical
     }
 
     /// Patch the latest on-disk document, preserving unrelated and unknown fields verbatim in value.
@@ -186,8 +202,45 @@ private let labels = [
     "Sleep / Wake": "睡眠或唤醒",
     "Move · Scroll · Swipe": "移动、滚动与轻扫",
     "Controls": "按键",
+    "Controls…": "按键配置…",
     "Tuning": "触控",
+    "Tuning & Settings…": "调校与设置…",
     "Wheel": "轮盘",
+    "Wheel…": "轮盘…",
+    "Touch Monitor": "触摸监视器",
+    "Open Config File": "打开配置文件",
+    "Pointer": "指针",
+    "Scroll": "滚动",
+    "General": "通用",
+    "Presets": "预设",
+    "Smart Pointer": "智能指针",
+    "iPad-style morphing pointer": "iPad 风格变形指针",
+    "Hide macOS arrow while active": "激活时隐藏系统箭头",
+    "Button stickiness": "按钮吸附力度",
+    "Move cursor to wheel app": "切换轮盘应用时移动指针",
+    "Acceleration curve": "加速曲线",
+    "Scroll Acceleration": "滚动加速",
+    "Press & Hold": "长按阶段",
+    "Long-press (Stage 1)": "长按（第一段）",
+    "Deep hold (Stage 2)": "深长按（第二段）",
+    "Deepest hold (Stage 3)": "最深长按（第三段）",
+    "Hold cancel grace": "长按取消宽限",
+    "Multi-Tap & Modes": "连按与模式",
+    "Hardware": "硬件信息",
+    "Permissions": "权限",
+    "Input Monitoring": "输入监控",
+    "Accessibility / Control": "辅助功能与控制",
+    "Diagnostics": "诊断",
+    "Open Touch Monitor": "打开触摸监视器",
+    "Dictation": "听写",
+    "Configuration": "配置文件",
+    "Config file": "配置路径",
+    "Open in Editor": "在编辑器中打开",
+    "Reveal in Finder": "在访达中显示",
+    "Reset pointer defaults": "恢复指针默认设置",
+    "Reset scroll defaults": "恢复滚动默认设置",
+    "Reset button defaults": "恢复按键默认设置",
+    "Reset all tuning to defaults": "恢复全部调校默认设置",
     "Status: Connected ✓": "已连接 ✓",
     "Status: Disconnected": "未连接",
     "Settings…": "设置…",

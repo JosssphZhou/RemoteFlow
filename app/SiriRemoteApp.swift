@@ -20,6 +20,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var mediaKeyInterceptor: MediaKeyInterceptor?
     private var touchHandler: TouchHandler?
     private var cursorHighlighter: CursorHighlighter?
+    private var morphingPointer: MorphingPointerController?
+    private var actionExecutor: MacActionExecutor?
     private var layerHUD: LayerHUD?
     private var appWheel: AppWheelController?
     private var dragIndicator: DragIndicator?
@@ -41,8 +43,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Settings UI
     private var settingsModel: SettingsModel?
     private var settingsWindow: SettingsWindowController?
+    private var tuningWindow: TuningWindowController?
     /// Debounces persisting Tuning-tab slider changes back into config.jsonc.
     private var tunePersistWork: DispatchWorkItem?
+    /// True while UI tuning edits are queued for debounced save (protects them from hot-reload overwrite).
+    private var tuneDirty = false
+    /// True when the last debounced tuning save failed (e.g. unparseable file on disk) and should
+    /// retry automatically on the next valid config reload.
+    private var tunePersistFailed = false
+    /// Last tuning snapshot synced with disk; used to merge only locally changed fields on save.
+    private var tuneBaseline: TuneSettings?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("RemoteFlow starting")
@@ -50,10 +60,51 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if let index = CommandLine.arguments.firstIndex(of: "--edit-profile") {
             guard index + 1 < CommandLine.arguments.count, CommandLine.arguments[index+1].hasPrefix("/"), CommandLine.arguments[index+1].hasSuffix(".jsonc") else { exit(2) }
             let config = ConfigStore.loadConfig()
-            let model = SettingsModel(initial: TuneSettings(seed: config.settings))
+            let initialTune = TuneSettings(seed: config.settings)
+            let model = SettingsModel(initial: initialTune)
             model.config = config
+            tuneBaseline = initialTune
             settingsModel = model
-            model.onApply = { [weak self] _ in self?.scheduleTunePersist() }
+            model.onApply = { [weak self] _ in
+                self?.tuneDirty = true
+                self?.scheduleTunePersist()
+            }
+            model.onSyncTune = { [weak self] tune in
+                self?.tuneBaseline = tune
+            }
+            model.onSaveConfig = { [weak self] newConfig in
+                guard let self else {
+                    try ConfigStore.save(newConfig)
+                    return newConfig
+                }
+                return try self.saveControlsConfig(newConfig)
+            }
+            model.onFlushPendingTune = { [weak self] in try self?.flushPendingTune() }
+            model.onProfileCreated = { [weak self] created in
+                guard let self else { return }
+                self.settingsModel?.config = created
+                self.settingsModel?.configFileExists = true
+                if !self.tuneDirty {
+                    self.settingsModel?.applyReloadedTune(TuneSettings(seed: created.settings))
+                } else if self.tunePersistFailed {
+                    self.persistTuneToConfig()
+                }
+            }
+            configWatcher = ConfigFileWatcher(url: ConfigStore.path) { [weak self] in
+                guard let self else { return }
+                let exists = FileManager.default.fileExists(atPath: ConfigStore.path.path)
+                let reloaded = ConfigStore.loadConfig()
+                self.settingsModel?.config = reloaded
+                self.settingsModel?.configFileExists = exists
+                if !self.tuneDirty {
+                    self.settingsModel?.applyReloadedTune(TuneSettings(seed: reloaded.settings))
+                } else if self.tunePersistFailed {
+                    self.persistTuneToConfig()
+                }
+            }
+            let tuningWin = TuningWindowController(model: model)
+            tuningWindow = tuningWin
+            model.onOpenTuning = { [weak tuningWin] in tuningWin?.show() }
             settingsWindow = SettingsWindowController(model: model)
             NSApp.setActivationPolicy(.regular)
             settingsWindow?.show()
@@ -70,6 +121,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if let idx = CommandLine.arguments.firstIndex(of: "--snapshot-layout"),
            idx + 1 < CommandLine.arguments.count {
             LayoutSnapshot.renderAndExit(to: CommandLine.arguments[idx + 1])
+            return
+        }
+
+        // Headless self-QC: `--snapshot-tuning <path> [section]` renders the Tuning window to a PNG
+        // and exits, without seizing the remote or opening a window.
+        if let idx = CommandLine.arguments.firstIndex(of: "--snapshot-tuning"),
+           idx + 1 < CommandLine.arguments.count {
+            let sectionArg = idx + 2 < CommandLine.arguments.count ? CommandLine.arguments[idx + 2] : nil
+            let section = sectionArg.flatMap(TuningSection.init(rawValue:)) ?? .pointer
+            TuningSnapshot.renderAndExit(to: CommandLine.arguments[idx + 1], section: section)
             return
         }
 
@@ -233,23 +294,70 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Tuning: config.jsonc's `settings` block is the source of truth — always seed from it (a
         // stale saved tune no longer shadows config edits), and re-seed on every hot-reload below.
-        let model = SettingsModel(initial: TuneSettings(seed: config.settings))
+        let initialTune = TuneSettings(seed: config.settings)
+        tuneBaseline = initialTune
+        let model = SettingsModel(initial: initialTune)
         model.onApply = { [weak self] tune in
             self?.applyTune(tune)
+            self?.tuneDirty = true
             self?.scheduleTunePersist()   // write slider values back into config.jsonc (debounced)
+        }
+        model.onSyncTune = { [weak self] tune in
+            self?.tuneBaseline = tune
+            self?.applyTune(tune)
+        }
+        model.onSaveConfig = { [weak self] newConfig in
+            guard let self else {
+                try ConfigStore.save(newConfig)
+                return newConfig
+            }
+            return try self.saveControlsConfig(newConfig)
+        }
+        model.onFlushPendingTune = { [weak self] in try self?.flushPendingTune() }
+        model.onProfileCreated = { [weak self] created in
+            self?.applyReloadedConfig(created)
         }
         model.config = config   // publish the live config to the Settings "Layout" tab
         settingsModel = model
         let settingsWin = SettingsWindowController(model: model)
         settingsWindow = settingsWin
+        let tuningWin = TuningWindowController(model: model)
+        tuningWindow = tuningWin
+        let openTuningSafely: () -> Void = { [weak settingsWin, weak tuningWin] in
+            if !FileManager.default.fileExists(atPath: ConfigStore.path.path) {
+                settingsWin?.show()
+            } else {
+                tuningWin?.show()
+            }
+        }
+        model.onOpenTuning = openTuningSafely
+        model.onOpenTouchMonitor = { [weak self] in self?.openTouchMonitor() }
         menuBarManager.onOpenSettings = { [weak settingsWin] in settingsWin?.show() }
-        // Convenience: `./HyperVibe --settings` pops the window open immediately.
+        menuBarManager.onOpenTuning = openTuningSafely
+        menuBarManager.onOpenWheel = { [weak settingsWin, weak model] in
+            if FileManager.default.fileExists(atPath: ConfigStore.path.path) {
+                model?.pendingOpenWheel = true
+            }
+            settingsWin?.show()
+        }
+        menuBarManager.onOpenTouchMonitor = { [weak self] in self?.openTouchMonitor() }
+        menuBarManager.onOpenConfig = {
+            if FileManager.default.fileExists(atPath: ConfigStore.path.path) {
+                NSWorkspace.shared.open(ConfigStore.path)
+            } else {
+                NSWorkspace.shared.open(ConfigStore.path.deletingLastPathComponent())
+            }
+        }
+        // Convenience: `./RemoteFlow --settings` or `--tuning` pops the window open immediately.
         if !FileManager.default.fileExists(atPath: ConfigStore.path.path) || CommandLine.arguments.contains("--settings") {
             DispatchQueue.main.async { settingsWin.show() }
+        } else if CommandLine.arguments.contains("--tuning") {
+            DispatchQueue.main.async { tuningWin.show() }
         }
 
         // The wheel toggle is an ordinary Action, dispatched through the existing executor.
         let actionExecutor = MacActionExecutor(workflowExecutor: workflowExecutor)
+        self.actionExecutor = actionExecutor
         let engineController = Controller(
             engine: MappingEngine(config: config),
             executor: actionExecutor
@@ -262,29 +370,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         configWatcher = ConfigFileWatcher(url: ConfigStore.path) { [weak self] in
             let reloaded = ConfigStore.loadConfig()
-            // A workflow mapping can hold a real modifier (Fn) down. Release before replacing the
-            // mapping so config reload can never orphan the matching key-up.
-            self?.remoteInputHandler?.releaseWorkflowInputs()
-            // If a sticky layer's mode was deleted/renamed in the edit, clear it — otherwise every
-            // key would resolve against a missing layer (→ nil → all bindings dead) with no way to
-            // pop it. Do this BEFORE reload so the pop lands on the old engine cleanly.
-            if let layer = self?.controller?.currentLayer, reloaded.modes[layer] == nil {
-                self?.remoteInputHandler?.clearStickyLayer()
-            }
-            self?.controller?.reload(config: reloaded)
-            // reload() resets the engine to the default mode; re-apply the current frontmost app so
-            // per-app bindings (e.g. terminal repeat-Delete) don't silently drop to global until the
-            // next app switch. (AppWatcher only fires on activation *changes*.)
-            if let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
-                self?.controller?.frontmostAppChanged(bundleID: bid)
-                rmDebug("🎯 reloaded profile → \(self?.controller?.currentMode ?? "<none>") for \(bid)")
-            }
-            self?.settingsModel?.config = reloaded   // keep the Layout tab in sync on hot-reload
-            self?.appWheel?.configure(apps: reloaded.settings.appWheel)   // and the launcher's app list
-            // Live-tune: re-seed tuning from the config's `settings` so editing config.jsonc updates
-            // cursor feel / thresholds immediately. The @Published didSet applies it (→ applyTune)
-            // only when the values actually changed, so mapping-only edits don't churn.
-            self?.settingsModel?.tune = TuneSettings(seed: reloaded.settings)
+            self?.applyReloadedConfig(reloaded)
             print("♻️ siriRemote config reloaded")
         }
         print("🧩 siriRemote config engine active — \(ConfigStore.path.path)")
@@ -345,16 +431,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let dragBadge = DragIndicator()
         dragIndicator = dragBadge
-        remoteInputHandler?.onStickyDrag = { on in on ? dragBadge.show() : dragBadge.hide() }
+        remoteInputHandler?.onStickyDrag = { [weak actionExecutor] on in
+            if on { actionExecutor?.cancelWheelCursor() }
+            on ? dragBadge.show() : dragBadge.hide()
+        }
 
         // `--touch-monitor`: open the live view alongside normal operation, so the remote keeps
         // working while its raw data is on screen. Read-only; it only observes.
         if CommandLine.arguments.contains("--touch-monitor") {
-            let monitor = TouchMonitorWindowController()
-            touchMonitor = monitor
-            if let size = touchHandler?.surfaceDimensions { monitor.model.surface = size }
-            touchHandler?.onRawTouch = { [weak monitor] snaps in monitor?.model.ingest(snaps) }
-            DispatchQueue.main.async { monitor.show() }
+            DispatchQueue.main.async { [weak self] in self?.openTouchMonitor() }
         }
 
         // Radial app launcher. Modal while open: the handler routes every button here, Select
@@ -382,6 +467,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         cursorHighlighter = CursorHighlighter()
+        let morphing = MorphingPointerController(cursorController: cursorController)
+        morphingPointer = morphing
+        touchHandler?.morphingPointer = morphing
+        remoteInputHandler?.morphingPointer = morphing
+        morphing.onCancelPendingWheel = { [weak actionExecutor] in
+            actionExecutor?.cancelWheelCursor()
+        }
+        actionExecutor.runProtectedClick = { [weak morphing] perform in
+            morphing?.beginTapClick()
+            defer { morphing?.endTapClick() }
+            perform()
+        }
+        actionExecutor.beginWheelCursorRequest = { [weak morphing] in
+            morphing?.beginWheelWarpRequest()
+        }
+        actionExecutor.onWheelCursorTarget = { [weak cursorController, weak morphing, weak self] point, reqGen in
+            guard cursorController?.isDragging != true else { return }
+            if let morphing {
+                guard morphing.warpAndSummon(at: point, requestGeneration: reqGen) != nil else { return }
+                if !morphing.enabled && self?.findCursorEnabled == true {
+                    self?.cursorHighlighter?.flash()
+                }
+            } else {
+                guard cursorController?.moveCursorTo(point) != nil else { return }
+                if self?.findCursorEnabled == true {
+                    self?.cursorHighlighter?.flash()
+                }
+            }
+        }
         touchHandler?.onShake = { [weak self] in
             guard let self = self, self.findCursorEnabled else { return }
             self.cursorHighlighter?.flash()
@@ -390,17 +504,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Focus-follows-cursor, restricted to fullscreen windows. Created before applyTune so the
         // config's value is what switches it on — it starts disabled and never self-enables.
         focusFollower = FocusFollowsCursor()
-        applyTune(model.tune)   // touchHandler + remoteInputHandler now exist — push the tuning
+        applyTune(model.tune)   // touchHandler + remoteInputHandler + morphingPointer now exist
+        morphing.start()
         remoteInputHandler?.onButtonActivity = { [weak self] in
             self?.touchHandler?.tryReconnectTrackpad()
         }
         
         // Start remote detection
-        remoteDetector = RemoteDetector { [weak self] device in
+        remoteDetector = RemoteDetector { [weak self, weak actionExecutor] device in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 let connected = (device != nil)
                 self.remoteInputHandler?.setRemoteDevice(device)
+                if !connected {
+                    actionExecutor?.cancelWheelCursor()
+                    self.morphingPointer?.resetAndDismiss()
+                }
                 self.menuBarManager.updateConnectionStatus(connected: connected)
                 self.settingsModel?.connected = connected
 
@@ -459,6 +578,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         mediaKeyInterceptor?.start()
     }
     
+    private func openTouchMonitor() {
+        let monitor = touchMonitor ?? TouchMonitorWindowController()
+        touchMonitor = monitor
+        if let size = touchHandler?.surfaceDimensions { monitor.model.surface = size }
+        touchHandler?.onRawTouch = { [weak monitor] snaps in monitor?.model.ingest(snaps) }
+        monitor.onClose = { [weak self] in
+            self?.touchHandler?.onRawTouch = nil
+            self?.touchMonitor = nil
+        }
+        monitor.show()
+    }
+
     /// Push cursor-feel settings from config into the touch handler (also called on hot reload).
     /// Push UI tuning values into the running touch handler (initial + on every settings change).
     private func applyTune(_ t: TuneSettings) {
@@ -479,45 +610,140 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         remoteInputHandler?.spacesModeWindow = t.spacesModeWindow
         findCursorEnabled = t.findCursorEnabled
         focusFollower?.enabled = t.focusFollowsCursor
+        morphingPointer?.enabled = t.morphingPointerEnabled
+        morphingPointer?.hideSystemCursor = t.hideCursorWhenMorphing
+        morphingPointer?.stickiness = t.pointerStickiness
+        actionExecutor?.wheelMoveCursorEnabled = t.wheelMoveCursor
+    }
+
+    private func applyReloadedConfig(_ reloaded: Config, retryFailedTune: Bool = true) {
+        // A workflow mapping can hold a real modifier (Fn) down. Release before replacing the
+        // mapping so config reload can never orphan the matching key-up.
+        remoteInputHandler?.releaseWorkflowInputs()
+        // If a sticky layer's mode was deleted/renamed in the edit, clear it — otherwise every
+        // key would resolve against a missing layer (→ nil → all bindings dead) with no way to
+        // pop it. Do this BEFORE reload so the pop lands on the old engine cleanly.
+        if let layer = controller?.currentLayer, reloaded.modes[layer] == nil {
+            remoteInputHandler?.clearStickyLayer()
+        }
+        controller?.reload(config: reloaded)
+        // reload() resets the engine to the default mode; re-apply the current frontmost app so
+        // per-app bindings (e.g. terminal repeat-Delete) don't silently drop to global until the
+        // next app switch. (AppWatcher only fires on activation *changes*.)
+        if let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
+            controller?.frontmostAppChanged(bundleID: bid)
+            rmDebug("🎯 reloaded profile → \(controller?.currentMode ?? "<none>") for \(bid)")
+        }
+        settingsModel?.config = reloaded
+        settingsModel?.configFileExists = FileManager.default.fileExists(atPath: ConfigStore.path.path)
+        appWheel?.configure(apps: reloaded.settings.appWheel)
+        // Live-tune: re-seed tuning from the config's `settings` unless the user has unsaved
+        // debounced slider drags in flight (which will merge field-by-field shortly). Uses
+        // `applyReloadedTune` so watcher reloads never mark tuning dirty or write back over edits.
+        if !tuneDirty {
+            settingsModel?.applyReloadedTune(TuneSettings(seed: reloaded.settings))
+        } else if retryFailedTune && tunePersistFailed {
+            persistTuneToConfig()
+        }
     }
 
     /// Persist Tuning-tab changes back into config.jsonc so config stays the single source of truth
     /// (a stale UserDefaults tune can no longer shadow it, and Layout-tab saves no longer revert
     /// tuning). Debounced — a slider drag fires `onApply` continuously; we only write ~0.4s after the
     /// last change to avoid a file write + engine reload per tick.
+    private func saveControlsConfig(_ newConfig: Config) throws -> Config {
+        // Onboarding has its own creation path; Controls never fabricates a missing profile from
+        // the empty fallback (preserving tuneDirty/tunePersistFailed until the profile returns).
+        guard FileManager.default.fileExists(atPath: ConfigStore.path.path) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let diskText = try String(contentsOf: ConfigStore.path, encoding: .utf8)
+        let onDisk: Config
+        do {
+            onDisk = try ConfigLoader.load(diskText)
+        } catch {
+            throw ConfigStore.SaveError.existingFileUnparseable
+        }
+        // Reject stale saves if the file on disk changed externally before the watcher fired,
+        // refreshing the UI immediately so external bindings are never overwritten.
+        if let loaded = settingsModel?.config, onDisk != loaded {
+            applyReloadedConfig(onDisk, retryFailedTune: false)
+            throw ConfigStore.SaveError.fileModifiedExternally
+        }
+        let merged = tuneDirty ? mergeTune(settingsModel?.tune, baseline: tuneBaseline, into: newConfig) : newConfig
+        let canonical = try ConfigStore.save(merged)
+        tunePersistWork?.cancel()
+        tunePersistWork = nil
+        tuneDirty = false
+        tunePersistFailed = false
+        settingsModel?.config = canonical
+        settingsModel?.applyReloadedTune(TuneSettings(seed: canonical.settings))
+        return canonical
+    }
+
+    private func flushPendingTune() throws {
+        guard tuneDirty else { return }
+        try persistTuneToConfigThrowing()
+        tunePersistWork?.cancel()
+        tunePersistWork = nil
+    }
+
     private func scheduleTunePersist() {
         tunePersistWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.persistTuneToConfig() }
+        tunePersistFailed = false
+        let work = DispatchWorkItem { [weak self] in
+            self?.tunePersistWork = nil
+            self?.persistTuneToConfig()
+        }
         tunePersistWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
-    private func persistTuneToConfig() {
-        guard let model = settingsModel, let base = model.config else { return }
-        let t = model.tune
-        let merged = base.withSettingsUpdated { s in
-            s.cursorSpeed = t.cursorSpeed
-            s.cursorDeadzone = t.cursorDeadzone
-            s.accelMin = t.accelMin
-            s.accelMax = t.accelMax
-            s.accelLowSpeed = t.accelLowSpeed
-            s.accelHighSpeed = t.accelHighSpeed
-            s.clickRiseThreshold = t.clickRiseThreshold
-            s.pressMoveMax = t.pressMoveMax
-            s.holdThreshold = t.holdThreshold
-            s.holdThreshold2 = t.holdThreshold2
-            s.holdThreshold3 = t.holdThreshold3
-            s.holdCancelGrace = t.holdCancelGrace
-            s.doubleTapWindow = t.doubleTapWindow
-            s.spacesModeWindow = t.spacesModeWindow
-            s.findCursorEnabled = t.findCursorEnabled
-            s.focusFollowsCursor = t.focusFollowsCursor
-            s.circularScroll = t.circularConfig
+    private func mergeTune(_ tune: TuneSettings?, baseline: TuneSettings?, into base: Config) -> Config {
+        guard let t = tune else { return base }
+        let ref = baseline ?? TuneSettings(seed: base.settings)
+        return base.withSettingsUpdated { s in
+            t.applyChanges(from: ref, onto: &s)
         }
-        // No change (e.g. this fire came from a hot-reload re-seed) → don't churn the file.
-        guard merged != base else { return }
-        do { try ConfigStore.save(merged) }
-        catch { NSLog("[siriRemote] tune persist failed: \(error)") }
+    }
+
+    private func persistTuneToConfigThrowing() throws {
+        guard let model = settingsModel else { return }
+        // Never overwrite/create config.jsonc before first-run onboarding has created it. Treat a
+        // missing file as a retryable failure so restoring a deleted/moved profile commits cleanly
+        // on the next valid reload instead of leaving tuneDirty stuck forever.
+        guard FileManager.default.fileExists(atPath: ConfigStore.path.path) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        // Merge only locally changed tuning fields into the latest validated on-disk document so
+        // concurrent external edits (to bindings OR unrelated tuning fields) are preserved.
+        let diskText = try String(contentsOf: ConfigStore.path, encoding: .utf8)
+        let base: Config
+        do {
+            base = try ConfigLoader.load(diskText)
+        } catch {
+            throw ConfigStore.SaveError.existingFileUnparseable
+        }
+        let merged = mergeTune(model.tune, baseline: tuneBaseline, into: base)
+        let canonical: Config
+        if merged != base {
+            canonical = try ConfigStore.save(merged)
+        } else {
+            canonical = base
+        }
+        model.config = canonical
+        tuneDirty = false
+        tunePersistFailed = false
+        model.applyReloadedTune(TuneSettings(seed: canonical.settings))
+    }
+
+    private func persistTuneToConfig() {
+        do {
+            try persistTuneToConfigThrowing()
+        } catch {
+            tunePersistFailed = true
+            NSLog("[siriRemote] tune persist failed: \(error)")
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -558,10 +784,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // the single source of truth and tuning re-seeds from it at launch, so a slider moved within
         // 0.4s of quitting was genuinely lost — it applied live, looked saved, and reverted on the
         // next start.
-        if let pending = tunePersistWork, !pending.isCancelled {
-            pending.cancel()
-            tunePersistWork = nil
-            persistTuneToConfig()
+        if tuneDirty || (tunePersistWork != nil && tunePersistWork?.isCancelled == false) {
+            try? flushPendingTune()
         }
 
         if CommandLine.arguments.contains("--native-ptt") {
@@ -571,6 +795,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             remoteInputHandler?.setDirectPushToTalk(false)
         }
         touchHandler?.stop()
+        morphingPointer?.stop()
         remoteDetector?.stopDetection()
         mediaKeyInterceptor?.stop()
         RCDControl.restore()

@@ -8,6 +8,14 @@ enum RemoteInputHandler {
     static var isTouchGuarded = false
 }
 enum Brightness { static func restoreIfDimmed() {} }
+final class MorphingPointerController {
+    func handleRemoteMoveDelta(deltaX: CGFloat, deltaY: CGFloat) {}
+    func clearLockOnly() {}
+    func setScrolling(_ scrolling: Bool) {}
+    func noteTouchUp() {}
+    func beginTapClick() {}
+    func endTapClick() {}
+}
 func rmDebug(_ message: String) {}
 
 private var failures = 0
@@ -90,7 +98,11 @@ private struct ScrollVerificationMain {
     static func verifyPointerSpeed() {
         final class Pointer: CursorController {
             var moves: [CGFloat] = []
-            override func moveCursor(deltaX: CGFloat, deltaY: CGFloat) { moves.append(deltaX) }
+            @discardableResult
+            override func moveCursor(deltaX: CGFloat, deltaY: CGFloat) -> CGPoint? {
+                moves.append(deltaX)
+                return nil
+            }
         }
         let pointer = Pointer()
         let touch = TouchHandler(cursorController: pointer)

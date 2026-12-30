@@ -46,6 +46,14 @@ public struct Config: Equatable {
         /// window owns its whole Space, so focusing it raises nothing and disturbs no window
         /// stack. Off by default: it changes which app receives input.
         public var focusFollowsCursor: Bool
+        /// iPad-style morphing pointer overlay + magnetic control snap + dwell-to-touch-scroll.
+        public var morphingPointerEnabled: Bool
+        /// Hide the native macOS arrow cursor while the remote's morphing dot is active.
+        public var hideCursorWhenMorphing: Bool
+        /// Magnetic button stickiness (pt of thumb push needed to break away; 0 = visual morph only).
+        public var pointerStickiness: Double
+        /// Automatically warp the pointer into the app switched/opened via the App Wheel.
+        public var wheelMoveCursor: Bool
     }
     public struct Mode: Equatable {
         public var inherits: String?
@@ -224,6 +232,10 @@ extension Config.Settings: Decodable {
         case spacesModeWindow
         case findCursorEnabled
         case focusFollowsCursor
+        case morphingPointerEnabled
+        case hideCursorWhenMorphing
+        case pointerStickiness
+        case wheelMoveCursor
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
@@ -248,6 +260,10 @@ extension Config.Settings: Decodable {
         spacesModeWindow = try c.decodeIfPresent(Double.self, forKey: .spacesModeWindow) ?? 5.0
         findCursorEnabled = try c.decodeIfPresent(Bool.self, forKey: .findCursorEnabled) ?? true
         focusFollowsCursor = try c.decodeIfPresent(Bool.self, forKey: .focusFollowsCursor) ?? false
+        morphingPointerEnabled = try c.decodeIfPresent(Bool.self, forKey: .morphingPointerEnabled) ?? true
+        hideCursorWhenMorphing = try c.decodeIfPresent(Bool.self, forKey: .hideCursorWhenMorphing) ?? true
+        pointerStickiness = try c.decodeIfPresent(Double.self, forKey: .pointerStickiness) ?? 28.0
+        wheelMoveCursor = try c.decodeIfPresent(Bool.self, forKey: .wheelMoveCursor) ?? true
     }
 }
 
@@ -320,6 +336,10 @@ extension Config.Settings: Encodable {
         try c.encode(spacesModeWindow, forKey: .spacesModeWindow)
         try c.encode(findCursorEnabled, forKey: .findCursorEnabled)
         try c.encode(focusFollowsCursor, forKey: .focusFollowsCursor)
+        try c.encode(morphingPointerEnabled, forKey: .morphingPointerEnabled)
+        try c.encode(hideCursorWhenMorphing, forKey: .hideCursorWhenMorphing)
+        try c.encode(pointerStickiness, forKey: .pointerStickiness)
+        try c.encode(wheelMoveCursor, forKey: .wheelMoveCursor)
     }
 }
 

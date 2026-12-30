@@ -33,8 +33,16 @@ final class MenuBarManager {
     /// Two-finger scroll scale (see `ScrollSpeed`).
     private(set) var scrollSpeed: ScrollSpeed = .medium
 
-    /// Set by the AppDelegate to open the SwiftUI settings window.
+    /// Set by the AppDelegate to open the SwiftUI Controls window.
     var onOpenSettings: (() -> Void)?
+    /// Set by the AppDelegate to open the dedicated Tuning & Settings window.
+    var onOpenTuning: (() -> Void)?
+    /// Set by the AppDelegate to open the Wheel editor directly.
+    var onOpenWheel: (() -> Void)?
+    /// Set by the AppDelegate to open the live Touch Monitor window.
+    var onOpenTouchMonitor: (() -> Void)?
+    /// Set by the AppDelegate to open ~/.config/remoteflow/config.jsonc.
+    var onOpenConfig: (() -> Void)?
 
     init(statusItem: NSStatusItem) {
         self.statusItem = statusItem
@@ -102,9 +110,26 @@ final class MenuBarManager {
         menu.addItem(statusMenuItem)
 
         menu.addItem(.separator())
-        let settingsItem = NSMenuItem(title: tr("Settings…"), action: #selector(openSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
+        let controlsItem = NSMenuItem(title: tr("Controls…"), action: #selector(openSettings), keyEquivalent: ",")
+        controlsItem.target = self
+        menu.addItem(controlsItem)
+
+        let tuningItem = NSMenuItem(title: tr("Tuning & Settings…"), action: #selector(openTuning), keyEquivalent: ";")
+        tuningItem.target = self
+        menu.addItem(tuningItem)
+
+        let wheelItem = NSMenuItem(title: tr("Wheel…"), action: #selector(openWheel), keyEquivalent: "")
+        wheelItem.target = self
+        menu.addItem(wheelItem)
+
+        menu.addItem(.separator())
+        let monitorItem = NSMenuItem(title: tr("Touch Monitor"), action: #selector(openTouchMonitor), keyEquivalent: "")
+        monitorItem.target = self
+        menu.addItem(monitorItem)
+
+        let configItem = NSMenuItem(title: tr("Open Config File"), action: #selector(openConfig), keyEquivalent: "")
+        configItem.target = self
+        menu.addItem(configItem)
 
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: tr("Quit"), action: #selector(quitApp), keyEquivalent: "q")
@@ -113,6 +138,10 @@ final class MenuBarManager {
     }
 
     @objc private func openSettings() { onOpenSettings?() }
+    @objc private func openTuning() { onOpenTuning?() }
+    @objc private func openWheel() { onOpenWheel?() }
+    @objc private func openTouchMonitor() { onOpenTouchMonitor?() }
+    @objc private func openConfig() { onOpenConfig?() }
 
     func updateConnectionStatus(connected: Bool) {
         DispatchQueue.main.async { [weak self] in

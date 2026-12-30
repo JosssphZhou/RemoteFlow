@@ -118,6 +118,8 @@ class RemoteInputHandler {
     static var lastButtonWasWheelConsumed = false
     private var wheelConsumedButtons = Set<String>()
     var onAppWheelButton: ((_ button: String) -> Void)?
+    /// Optional morphing pointer controller for click feedback.
+    var morphingPointer: MorphingPointerController?
 
     /// Multi-stage hold progress, for the on-screen HUD. `onHoldBegan` carries every BOUND stage
     /// with its threshold and a short label for the action it would run; `onHoldEnded` reports which
@@ -615,6 +617,9 @@ class RemoteInputHandler {
             let key = Self.configKey(for: buttonName)
             DispatchQueue.main.async { NotificationCenter.default.post(name: RemoteLearning.picked, object: key) }
             return
+        }
+        if buttonName == "select" && !Self.isAppWheelOpen {
+            morphingPointer?.setClickPressed(isPressed)
         }
         if isPressed { Self.lastButtonWasWheelConsumed = false }
         // Consume the complete physical pair even if its press just closed the wheel.
@@ -1452,6 +1457,7 @@ class RemoteInputHandler {
         isDragging = false
         cursorController.isDragging = false
         cursorController.mouseUp()
+        morphingPointer?.setDragging(false)
         onStickyDrag?(false)
     }
 
@@ -1496,6 +1502,7 @@ class RemoteInputHandler {
                 self.isDragging = true
                 self.isStickyDragging = true
                 self.cursorController.isDragging = true
+                self.morphingPointer?.setDragging(true)
                 self.cursorController.mouseDown()
                 self.onStickyDrag?(true)
             }
@@ -1636,6 +1643,7 @@ class RemoteInputHandler {
         // walking away would otherwise leave the left mouse button held down across the whole
         // system, with no way back short of clicking manually.
         endStickyDrag()
+        morphingPointer?.resetAndDismiss()
         stopAllKeyRepeats()   // don't leak auto-repeat timers if the remote disconnects mid-hold
         cancelHoldStages()    // and don't leave release-to-select stage timers pending
         cancelPendingSingles()   // and don't let a delayed single fire after disconnect
@@ -1744,6 +1752,7 @@ class RemoteInputHandler {
             clickActiveClearWork?.cancel()
             clickActiveClearWork = nil
             cursorController.isClickActive = false
+            morphingPointer?.setClickPressed(false)
             // Sticky drag is deliberately NOT ended here: it is built to outlive the button. Only
             // losing the device (releaseAllHeldKeys) or a deliberate press drops it.
         }
