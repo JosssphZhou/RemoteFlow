@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip"><img src="docs/images/download-mac.svg" width="216" height="46" alt="Download RemoteFlow for Mac (Apple silicon, ZIP)"></a><br>
   <sub>Apple silicon | macOS 13+ | USB-C Siri Remote (3rd generation, A2854)</sub><br>
-  <sub>Developer ID signed. This beta is unnotarized and macOS may block it. <a href="#build-from-source">Build from source</a></sub>
+  <sub>Signed with Developer ID and notarized by Apple. <a href="#build-from-source">Build from source</a></sub>
 </p>
 
 <!-- badges:start -->
@@ -52,8 +52,8 @@ The wheel in [codex-siri-remote](https://github.com/luobosibing2/codex-siri-remo
 ### Pair and install
 
 1. Quit other remote utilities. Open **System Settings → Bluetooth** on your Mac. Hold **Back + Volume Up** on the remote near the Mac, then select it in Bluetooth.
-2. Unzip the [Mac download](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip), drag **RemoteFlow.app** into **Applications** and open it. Look for the remote in the menu bar. If macOS blocks the app, keep security protections on and [build locally](#build-from-source).
-3. In **Privacy & Security**, allow **Accessibility** for keyboard and pointer actions and **Input Monitoring** for remote input. If your Mac lists control permissions under system and app protection overrides, select RemoteFlow there. Restart RemoteFlow if prompted.
+2. Unzip the [Mac download](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip), drag **RemoteFlow.app** into **Applications** and open it. Look for the remote in the menu bar.
+3. In **Privacy & Security**, allow **Accessibility** for keyboard and pointer actions and **Input Monitoring** for remote input. If your Mac lists control permissions under system and app protection overrides, select RemoteFlow there. Restart RemoteFlow if prompted. Switching desktops or running AppleScript may also prompt you for Automation access.
 4. Choose the recommended layout, start blank or copy a HyperVibe profile. The original stays untouched. Only import profiles you trust. Shell and AppleScript actions can run commands on your Mac.
 
 ### Try the setup in the film

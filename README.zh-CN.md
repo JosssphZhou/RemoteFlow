@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip"><img src="docs/images/download-mac.zh-CN.svg" width="174" height="46" alt="下载 RemoteFlow Mac 版（Apple 芯片，ZIP）"></a><br>
   <sub>配备 Apple 芯片的 Mac（macOS 13 及以上）和第三代 USB-C Siri Remote（A2854）</sub><br>
-  <sub>此测试版已用 Developer ID 签名，尚未经 Apple 公证。macOS 可能阻止启动。<a href="#从源码编译">从源码编译</a></sub>
+  <sub>已使用 Developer ID 签名并通过 Apple 公证。<a href="#从源码编译">从源码编译</a></sub>
 </p>
 
 <!-- badges:start -->
@@ -52,8 +52,8 @@ RemoteFlow 是一款开源的 Mac 菜单栏应用。按住遥控器的语音键�
 ### 配对和安装
 
 1. 退出其他遥控工具。在 Mac 上打开「系统设置 → 蓝牙」。将遥控器靠近 Mac，同时按住 **返回键和音量加键**，在蓝牙列表中选中遥控器。
-2. 解压 [Mac 版安装包](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip)，将 **RemoteFlow.app** 拖入「应用程序」并打开。点菜单栏里的遥控器图标进入设置。如果 macOS 阻止启动，请保留系统安全保护，改用[源码编译](#从源码编译)。
-3. 在「隐私与安全性」中允许「辅助功能」和「输入监控」，分别用于控制键鼠和读取遥控器输入。如果系统将控制权限列在「系统与 App 保护覆盖」下，请在那里选择 RemoteFlow。按提示重新启动 RemoteFlow。
+2. 解压 [Mac 版安装包](https://github.com/JosssphZhou/RemoteFlow/releases/download/v0.1.0-beta.2/RemoteFlow-0.1.0-beta.2-arm64.zip)，将 **RemoteFlow.app** 拖入「应用程序」并打开。点菜单栏里的遥控器图标进入设置。
+3. 在「隐私与安全性」中允许「辅助功能」和「输入监控」，分别用于控制键鼠和读取遥控器输入。如果系统将控制权限列在「系统与 App 保护覆盖」下，请在那里选择 RemoteFlow。按提示重新启动 RemoteFlow。切换桌面或运行 AppleScript 时，系统还可能请求「自动化」权限。
 4. 选择推荐配置、空白配置，或复制已有的 HyperVibe 配置。原文件保持不变。配置中的 Shell 和 AppleScript 可以在本机执行命令，请只导入可信文件。
 
 ### 试试宣传片里的操作

@@ -1,4 +1,20 @@
-# Release packaging
+# RemoteFlow release packaging
+
+The RemoteFlow Beta 2 download is the app alone. It uses a Developer ID Application signature with the hardened runtime, Bluetooth and Apple Events entitlements, and a stapled Apple notarization ticket. The ad hoc build in CI checks compilation and linking. The maintainer signs and notarizes the release separately using Xcode.
+
+After extracting the published ZIP, verify the app on a Mac.
+
+```sh
+codesign --verify --deep --strict --verbose=2 RemoteFlow.app
+xcrun stapler validate RemoteFlow.app
+spctl --assess --type execute --verbose=2 RemoteFlow.app
+```
+
+Gatekeeper should report `source=Notarized Developer ID`. Test pointer movement with a paired Siri Remote after signing. Older HyperVibe builds reported a crash in the MultitouchSupport callback under the hardened runtime.
+
+## Legacy HyperVibe packaging
+
+The instructions below describe the upstream HyperVibe packages. Use the [RemoteFlow download](../README.md) for the current release.
 
 The release builder creates two Apple-silicon macOS downloads from a clean checkout:
 
@@ -81,8 +97,6 @@ dist/package.sh --personal --version local --config /path/to/config.jsonc --with
 
 Personal output prints a warning and must never be uploaded to GitHub.
 
-## Signing and Gatekeeper
+## Legacy HyperVibe signing and Gatekeeper
 
-These beta archives are ad-hoc signed, not Apple-notarized. The hardened runtime is intentionally
-disabled because it terminates the private MultitouchSupport callback used by the remote trackpad.
-On first launch, use **right-click → Open**. Do not tell users to globally disable Gatekeeper.
+The legacy packaging scripts produce ad hoc signatures with the hardened runtime disabled. Keep Gatekeeper enabled.
