@@ -399,8 +399,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         remoteDetector = RemoteDetector { [weak self] device in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                let connected = (device != nil)
-                self.remoteInputHandler?.setRemoteDevice(device)
+                let connected = self.remoteInputHandler?.setRemoteDevice(device) ?? false
                 self.menuBarManager.updateConnectionStatus(connected: connected)
                 self.settingsModel?.connected = connected
 
@@ -408,16 +407,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // this callback can run more than once per physical connect, which would otherwise
                 // stack up identical "Connected" cards.
                 if self.lastConnectedState != connected {
+                    let wasConnected = self.lastConnectedState == true
                     self.lastConnectedState = connected
-                    connected ? self.layerHUD?.showRemoteConnected()
-                              : self.layerHUD?.showRemoteDisconnected()
+                    if connected {
+                        print("✅ Siri Remote connected")
+                        self.layerHUD?.showRemoteConnected()
 
-                    // Reconnecting is itself a wake signal: the remote sleeps after a few minutes
-                    // idle, so a screen dimmed with the Power button is typically found the next
-                    // morning with the remote asleep. Restoring here means picking the remote up is
-                    // enough — it does not depend on a specific button or touch arriving first, and
-                    // it covers the case where the trackpad has not re-attached yet.
-                    if connected { Brightness.restoreIfDimmed() }
+                        // Reconnecting is itself a wake signal: the remote sleeps after a few minutes
+                        // idle, so a screen dimmed with the Power button is typically found the next
+                        // morning with the remote asleep. Restoring here means picking the remote up is
+                        // enough — it does not depend on a specific button or touch arriving first, and
+                        // it covers the case where the trackpad has not re-attached yet.
+                        Brightness.restoreIfDimmed()
+                    } else if wasConnected {
+                        self.layerHUD?.showRemoteDisconnected()
+                    }
                 }
             }
         }
