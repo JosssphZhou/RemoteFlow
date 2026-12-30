@@ -60,23 +60,21 @@ struct TuningView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             refreshStatus()
-            if selection == .device && model.connected { device.start() }
+            if model.connected { device.start() }
         }
         .onChange(of: selection) { next in
             if next == .device {
                 refreshPermissions()
-                if model.connected { device.start() }
-            } else {
-                device.stop()
+                if model.connected { device.refresh() }
             }
             if next == .general {
                 launchAtLogin = LaunchAtLogin.state.isOn
             }
         }
         .onChange(of: model.connected) { connected in
-            if selection == .device && connected {
+            if connected {
                 device.start()
-            } else if !connected {
+            } else {
                 device.stop()
             }
         }
@@ -149,25 +147,27 @@ struct TuningView: View {
 
             Spacer()
 
-            Button {
-                model.onOpenTouchMonitor?()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    Text(tr("Touch Monitor"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    Spacer()
+            if model.onOpenTouchMonitor != nil {
+                Button {
+                    model.onOpenTouchMonitor?()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text(tr("Touch Monitor"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.05)))
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.05)))
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .padding(.bottom, 12)
             }
-            .buttonStyle(.plain)
-            .padding(.bottom, 12)
         }
         .padding(.horizontal, 10)
         .frame(width: 178)
@@ -194,10 +194,19 @@ struct TuningView: View {
             Divider()
 
             Form {
+                if !model.configFileExists && (selection == .pointer || selection == .scroll || selection == .buttons) {
+                    Section {
+                        Label(rf("Config file not found. Restore the file or finish setup in Controls to edit tuning.",
+                                 "未找到配置文件。请恢复文件或在“按键”窗口完成初始化后再调整调校设置。"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.orange)
+                    }
+                }
                 switch selection {
-                case .pointer: pointerContent
-                case .scroll:  scrollContent
-                case .buttons: buttonsContent
+                case .pointer: pointerContent.disabled(!model.configFileExists)
+                case .scroll:  scrollContent.disabled(!model.configFileExists)
+                case .buttons: buttonsContent.disabled(!model.configFileExists)
                 case .device:  deviceContent
                 case .general: generalContent
                 }
@@ -337,7 +346,7 @@ struct TuningView: View {
         } header: {
             Text(tr("Click"))
         } footer: {
-            Text(rf("Pressing to click freezes the cursor so it doesn't drift. Lower sensitivity freezes more readily; higher move tolerance keeps it from feeling stuck.", "按下时暂时固定指针，避免漂移。灵敏度越低越容易锁定，容差越高越不易卡顿。"))
+            Text(rf("Pressing to click freezes the cursor so it doesn't drift. Lower sensitivity freezes more readily; lower move tolerance releases the freeze sooner if it feels stuck.", "按下时暂时固定指针，避免漂移。灵敏度越低越容易锁定，容差越低越容易解除锁定、减少卡顿感。"))
         }
 
         Section {
@@ -511,7 +520,7 @@ struct TuningView: View {
                    ),
                    range: 0.0...3.0,
                    minIcon: "xmark.circle", maxIcon: "hourglass",
-                   display: { $0 < 0.05 ? rf("Off", "关闭") : String(format: "%.1fs", $0) })
+                   display: { $0 <= 0 ? rf("Off", "关闭") : ($0 < 0.1 ? String(format: "%.2fs", $0) : String(format: "%.1fs", $0)) })
         } header: {
             Text(tr("Press & Hold"))
         } footer: {
@@ -548,11 +557,18 @@ struct TuningView: View {
     private var deviceContent: some View {
         Section {
             if model.connected {
-                if device.battery == nil && device.firmware == nil && device.address == nil
-                    && device.name == nil && device.interfaces.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(rf("Reading device information…", "正在读取设备信息…"))
+                let noDetails = device.battery == nil && device.firmware == nil && device.address == nil
+                    && device.name == nil && device.interfaces.isEmpty
+                if noDetails {
+                    if device.refreshing || device.updatedAt == nil {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(rf("Reading device information…", "正在读取设备信息…"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(rf("Device details unavailable", "无法读取设备信息"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
@@ -604,7 +620,8 @@ struct TuningView: View {
                                         .frame(width: 92, alignment: .leading)
                                     Text(i.label).font(.system(size: 11))
                                     Spacer()
-                                    Text("in \(i.maxInput) / feat \(i.maxFeature)")
+                                    Text(rf("in \(i.maxInput) / feat \(i.maxFeature)",
+                                            "输入 \(i.maxInput) / 特性 \(i.maxFeature)"))
                                         .font(.system(size: 10, design: .monospaced))
                                         .foregroundStyle(.tertiary)
                                 }
@@ -612,7 +629,8 @@ struct TuningView: View {
                         }
                         .padding(.top, 4)
                     } label: {
-                        rowLabel("HID interfaces (\(device.interfaces.count))", "list.bullet.indent")
+                        rowLabel(rf("HID interfaces (\(device.interfaces.count))",
+                                    "HID 接口（\(device.interfaces.count)）"), "list.bullet.indent")
                     }
                 }
             } else {
@@ -658,16 +676,18 @@ struct TuningView: View {
             Text(rf("On newer macOS versions, control permissions may appear under Privacy & Security > System & App Protection Overrides.", "在较新的 macOS 中，控制权限可能位于「隐私与安全性」的系统与应用保护覆盖中。"))
         }
 
-        Section {
-            Button {
-                model.onOpenTouchMonitor?()
-            } label: {
-                rowLabel(tr("Open Touch Monitor"), "waveform.path.ecg")
+        if model.onOpenTouchMonitor != nil {
+            Section {
+                Button {
+                    model.onOpenTouchMonitor?()
+                } label: {
+                    rowLabel(tr("Open Touch Monitor"), "waveform.path.ecg")
+                }
+            } header: {
+                Text(tr("Diagnostics"))
+            } footer: {
+                Text(rf("Inspect live clickpad contact coordinates, contact ellipse, and Z-force hover curve.", "实时查看触控板坐标、接触椭圆与 Z 轴压力/悬停曲线。"))
             }
-        } header: {
-            Text(tr("Diagnostics"))
-        } footer: {
-            Text(rf("Inspect live clickpad contact coordinates, contact ellipse, and Z-force hover curve.", "实时查看触控板坐标、接触椭圆与 Z 轴压力/悬停曲线。"))
         }
     }
 
@@ -694,7 +714,7 @@ struct TuningView: View {
         } header: {
             Text(tr("Startup"))
         } footer: {
-            Text(launchAtLoginError.map { "Couldn't change it: \($0)" }
+            Text(launchAtLoginError.map { rf("Couldn't change it: \($0)", "无法更改：\($0)") }
                  ?? LaunchAtLogin.note
                  ?? rf("Start RemoteFlow when you log in.", "登录 Mac 后自动启动 RemoteFlow。"))
                 .font(.system(size: 11))
@@ -726,8 +746,13 @@ struct TuningView: View {
                 } label: {
                     Label(tr("Open in Editor"), systemImage: "square.and.pencil")
                 }
+                .disabled(!model.configFileExists)
                 Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.path])
+                    if FileManager.default.fileExists(atPath: ConfigStore.path.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.path])
+                    } else {
+                        NSWorkspace.shared.open(ConfigStore.path.deletingLastPathComponent())
+                    }
                 } label: {
                     Label(tr("Reveal in Finder"), systemImage: "folder")
                 }
@@ -745,6 +770,7 @@ struct TuningView: View {
             } label: {
                 rowLabel(tr("Reset all tuning to defaults"), "arrow.counterclockwise")
             }
+            .disabled(!model.configFileExists)
         }
     }
 
@@ -768,11 +794,11 @@ struct TuningView: View {
 
     private func batterySymbol(_ pct: Int) -> String {
         switch pct {
-        case ..<13:  return "battery.0percent"
-        case ..<38:  return "battery.25percent"
-        case ..<63:  return "battery.50percent"
-        case ..<88:  return "battery.75percent"
-        default:     return "battery.100percent"
+        case ..<13:  return "battery.0"
+        case ..<38:  return "battery.25"
+        case ..<63:  return "battery.50"
+        case ..<88:  return "battery.75"
+        default:     return "battery.100"
         }
     }
 

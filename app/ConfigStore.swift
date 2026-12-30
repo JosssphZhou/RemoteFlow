@@ -42,13 +42,28 @@ enum ConfigStore {
     /// The ConfigFileWatcher WILL fire after this write and hot-reload — but it reloads the exact
     /// same values, and nothing in the reload path (`SiriRemoteApp`'s watcher closure) writes the
     /// file, so there is no save→reload→save loop.
-    enum SaveError: Error { case existingFileUnparseable }
+    enum SaveError: LocalizedError {
+        case existingFileUnparseable
+        case fileModifiedExternally
 
-    static func save(_ config: Config) throws {
+        var errorDescription: String? {
+            switch self {
+            case .existingFileUnparseable:
+                return rf("The config file on disk has a syntax error. Fix it before saving from Settings.",
+                          "磁盘上的配置文件存在语法错误，请先修复后再在设置中保存。")
+            case .fileModifiedExternally:
+                return rf("The config file was modified externally. Your view has been refreshed; please apply your edit again.",
+                          "配置文件已被外部修改，视图已刷新，请重新应用本次更改。")
+            }
+        }
+    }
+
+    @discardableResult
+    static func save(_ config: Config) throws -> Config {
         let text = try ConfigWriter.serialize(config)
         // Guard 1: never write a config the loader would reject (would drop the app to the empty
         // fallback while a broken file sits on disk).
-        _ = try ConfigLoader.load(text)
+        let canonical = try ConfigLoader.load(text)
         // Guard 2 (data-loss): if the file on disk currently exists but does NOT parse — e.g. a
         // hand-edit typo the app is temporarily running the empty fallback for — REFUSE to overwrite
         // it. The user's real modes/bindings are still in that file; a UI write (built from the
@@ -62,6 +77,7 @@ enum ConfigStore {
             try? existing.write(to: path.appendingPathExtension("bak"))
         }
         try text.write(to: path, atomically: true, encoding: .utf8)
+        return canonical
     }
 
     /// Patch the latest on-disk document, preserving unrelated and unknown fields verbatim in value.

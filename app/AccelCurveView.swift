@@ -81,7 +81,8 @@ struct AccelCurveView: View {
             HStack(spacing: 0) {
                 Label(slowLabel, systemImage: "tortoise.fill")
                 Spacer()
-                Text(String(format: "gain %.2f× → %.2f×", accelMin, accelMax))
+                Text(rf(String(format: "gain %.2f× → %.2f×", accelMin, accelMax),
+                        String(format: "增益 %.2f× → %.2f×", accelMin, accelMax)))
                     .monospacedDigit()
                 Spacer()
                 Label(fastLabel, systemImage: "hare.fill")

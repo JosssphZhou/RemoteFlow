@@ -13,8 +13,8 @@ struct SettingsView: View {
     }
     @State private var panel: Panel?
     @State private var learning = false
-    @State private var setup = !FileManager.default.fileExists(atPath: ConfigStore.path.path)
     @State private var problem: String?
+    private var setup: Bool { !model.configFileExists }
     private var legacy: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/siriremote/config.jsonc")
     }
@@ -23,10 +23,14 @@ struct SettingsView: View {
             let text = try source.map { try String(contentsOf: $0, encoding: .utf8) } ?? ConfigStore.minimalFallback
             let config = try ConfigLoader.load(text)
             try Data(text.utf8).write(to: ConfigStore.path, options: .withoutOverwriting)
-            model.config = config
-            model.tune = TuneSettings(seed: config.settings)
+            if let onCreated = model.onProfileCreated {
+                onCreated(config)
+            } else {
+                model.config = config
+                model.configFileExists = true
+                model.applyReloadedTune(TuneSettings(seed: config.settings))
+            }
             problem = nil
-            setup = false
         } catch { problem = error.localizedDescription }
     }
 
@@ -68,13 +72,22 @@ struct SettingsView: View {
         }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
-        .onAppear { consumePendingWheel() }
-        .onChange(of: model.pendingOpenWheel) { _ in consumePendingWheel() }
+        .onAppear { syncSetupState(); consumePendingWheel() }
+        .onChange(of: model.configFileExists) { exists in
+            if !exists {
+                panel = nil
+                learning = false
+            } else {
+                consumePendingWheel()
+            }
+        }
+        .onChange(of: model.pendingOpenWheel) { _ in syncSetupState(); consumePendingWheel() }
         .sheet(item: $panel) { page in
             switch page {
             case .wheel:
                 if let config = model.config {
                     AppWheelSettingsView(items: config.settings.appWheel) { items in
+                        try model.onFlushPendingTune?()
                         model.config = try ConfigStore.saveAppWheel(items)
                     }
                 }
@@ -88,8 +101,16 @@ struct SettingsView: View {
         }
     }
 
+    private func syncSetupState() {
+        let exists = FileManager.default.fileExists(atPath: ConfigStore.path.path)
+        if model.configFileExists != exists {
+            model.configFileExists = exists
+        }
+    }
+
     private func consumePendingWheel() {
         guard model.pendingOpenWheel else { return }
+        syncSetupState()
         model.pendingOpenWheel = false
         if !setup {
             present(.wheel)
@@ -98,8 +119,14 @@ struct SettingsView: View {
 
     private func save(_ newConfig: Config) {
         do {
-            try ConfigStore.save(newConfig)
-            model.config = newConfig
+            let saved: Config
+            if let onSave = model.onSaveConfig {
+                saved = try onSave(newConfig)
+            } else {
+                try ConfigStore.save(newConfig)
+                saved = newConfig
+            }
+            model.config = saved
         } catch {
             problem = error.localizedDescription
         }
@@ -128,11 +155,13 @@ struct SettingsView: View {
             } label: {
                 Label(tr("Tuning & Settings…"), systemImage: "slider.horizontal.3")
             }
-            Button {
-                learning = false
-                model.onOpenTouchMonitor?()
-            } label: {
-                Label(tr("Touch Monitor"), systemImage: "waveform.path.ecg")
+            if model.onOpenTouchMonitor != nil {
+                Button {
+                    learning = false
+                    model.onOpenTouchMonitor?()
+                } label: {
+                    Label(tr("Touch Monitor"), systemImage: "waveform.path.ecg")
+                }
             }
         } label: {
             Image(systemName: "ellipsis")
