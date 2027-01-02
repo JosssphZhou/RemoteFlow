@@ -400,7 +400,20 @@ class TouchHandler {
     /// `--dump-touches`: log every MTTouch field, to find out which the remote actually populates.
     /// We only ever read `normalizedVector.position` and `zTotal`; the struct carries more.
     /// Set to observe raw touch frames (the touch-monitor window). Called on the MAIN thread.
-    var onRawTouch: (([TouchSnapshot]) -> Void)?
+    /// Synchronized by `touchStateLock` so opening/closing the monitor never races with 69Hz input.
+    private var storedOnRawTouch: (([TouchSnapshot]) -> Void)?
+    var onRawTouch: (([TouchSnapshot]) -> Void)? {
+        get {
+            touchStateLock.lock()
+            defer { touchStateLock.unlock() }
+            return storedOnRawTouch
+        }
+        set {
+            touchStateLock.lock()
+            storedOnRawTouch = newValue
+            touchStateLock.unlock()
+        }
+    }
 
     private let dumpTouches = CommandLine.arguments.contains("--dump-touches")
     private static var dumpCount = 0
@@ -420,7 +433,7 @@ class TouchHandler {
         touchStateLock.lock()
         defer { touchStateLock.unlock() }
         // Live monitor tap: every frame, verbatim, for the touch-monitor window. Nil in normal use.
-        if let sink = onRawTouch, let touches = touches {
+        if let sink = storedOnRawTouch, let touches = touches {
             let snaps = (0..<count).map { TouchSnapshot(touches[$0]) }
             DispatchQueue.main.async { sink(snaps) }
         }

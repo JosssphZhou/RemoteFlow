@@ -14,15 +14,14 @@ struct AccelCurveView: View {
     var accelMax: Double
     var lowSpeed: Double
     var highSpeed: Double
-    var curve: Double
+    var curve: Double = 1.0
+    var slowLabel: String = "slow circling"
+    var fastLabel: String = "fast"
 
     /// Same ramp TouchHandler applies: smoothstep between the two speeds, bent by `curve`.
     private func gain(at speed: Double) -> Double {
-        guard highSpeed > lowSpeed else { return speed < lowSpeed ? accelMin : accelMax }
-        let x = min(max((speed - lowSpeed) / (highSpeed - lowSpeed), 0), 1)
-        var t = x * x * (3 - 2 * x)
-        if curve != 1, t > 0 { t = pow(t, curve) }
-        return accelMin + (accelMax - accelMin) * t
+        PointerPreset.velocityGain(speed: speed, accelMin: accelMin, accelMax: accelMax,
+                                   lowSpeed: lowSpeed, highSpeed: highSpeed, curve: curve)
     }
 
     /// A little past `highSpeed`, so the flat cap is visible rather than ending at the knee.
@@ -80,12 +79,13 @@ struct AccelCurveView: View {
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.quaternary))
 
             HStack(spacing: 0) {
-                Label("slow circling", systemImage: "tortoise.fill")
+                Label(slowLabel, systemImage: "tortoise.fill")
                 Spacer()
-                Text(String(format: "gain %.2f× → %.2f×", accelMin, accelMax))
+                Text(rf(String(format: "gain %.2f× → %.2f×", accelMin, accelMax),
+                        String(format: "增益 %.2f× → %.2f×", accelMin, accelMax)))
                     .monospacedDigit()
                 Spacer()
-                Label("fast", systemImage: "hare.fill")
+                Label(fastLabel, systemImage: "hare.fill")
             }
             .font(.system(size: 10))
             .foregroundStyle(.secondary)

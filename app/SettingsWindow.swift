@@ -39,7 +39,6 @@ final class SettingsWindowController {
                 forName: NSWindow.willCloseNotification, object: win, queue: .main
             ) { [weak self] _ in
                 RemoteLearning.active = false
-                self?.model.device.stop()
                 self?.window = nil
                 if let observer = self?.closeObserver { NotificationCenter.default.removeObserver(observer) }
                 self?.closeObserver = nil

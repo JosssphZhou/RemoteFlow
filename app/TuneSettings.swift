@@ -138,4 +138,151 @@ struct TuneSettings: Codable, Equatable {
             accelHighSpeed: circularAccelHighSpeed,
             accelCurve: circularAccelCurve)
     }
+
+    var matchingPointerPreset: PointerPreset? {
+        PointerPreset.matching(
+            cursorSpeed: cursorSpeed,
+            cursorDeadzone: cursorDeadzone,
+            accelMin: accelMin,
+            accelMax: accelMax,
+            accelLowSpeed: accelLowSpeed,
+            accelHighSpeed: accelHighSpeed
+        )
+    }
+
+    mutating func apply(_ preset: PointerPreset) {
+        let v = preset.values
+        cursorSpeed = v.cursorSpeed
+        cursorDeadzone = v.cursorDeadzone
+        accelMin = v.accelMin
+        accelMax = v.accelMax
+        accelLowSpeed = v.accelLowSpeed
+        accelHighSpeed = v.accelHighSpeed
+    }
+
+    mutating func resetPointer() {
+        let d = TuneSettings.default
+        cursorSpeed = d.cursorSpeed
+        cursorDeadzone = d.cursorDeadzone
+        accelMin = d.accelMin
+        accelMax = d.accelMax
+        accelLowSpeed = d.accelLowSpeed
+        accelHighSpeed = d.accelHighSpeed
+        clickRiseThreshold = d.clickRiseThreshold
+        pressMoveMax = d.pressMoveMax
+        findCursorEnabled = d.findCursorEnabled
+        focusFollowsCursor = d.focusFollowsCursor
+    }
+
+    mutating func resetScroll() {
+        let d = TuneSettings.default
+        circularEnabled = d.circularEnabled
+        circularMinRadius = d.circularMinRadius
+        circularStartThreshold = d.circularStartThreshold
+        circularPixelsPerRadian = d.circularPixelsPerRadian
+        circularScrollEase = d.circularScrollEase
+        circularInvert = d.circularInvert
+        circularAccelMin = d.circularAccelMin
+        circularAccelMax = d.circularAccelMax
+        circularAccelLowSpeed = d.circularAccelLowSpeed
+        circularAccelHighSpeed = d.circularAccelHighSpeed
+        circularAccelCurve = d.circularAccelCurve
+    }
+
+    /// Applies only the fields that differ from `baseline` onto `settings`, so concurrent
+    /// external edits to unrelated tuning fields (including individual circular-scroll fields)
+    /// are preserved instead of overwritten.
+    func applyChanges(from baseline: TuneSettings, onto s: inout Config.Settings) {
+        if cursorSpeed != baseline.cursorSpeed { s.cursorSpeed = cursorSpeed }
+        if cursorDeadzone != baseline.cursorDeadzone { s.cursorDeadzone = cursorDeadzone }
+        if accelMin != baseline.accelMin { s.accelMin = accelMin }
+        if accelMax != baseline.accelMax { s.accelMax = accelMax }
+        if accelLowSpeed != baseline.accelLowSpeed { s.accelLowSpeed = accelLowSpeed }
+        if accelHighSpeed != baseline.accelHighSpeed { s.accelHighSpeed = accelHighSpeed }
+        if clickRiseThreshold != baseline.clickRiseThreshold { s.clickRiseThreshold = clickRiseThreshold }
+        if pressMoveMax != baseline.pressMoveMax { s.pressMoveMax = pressMoveMax }
+        if holdThreshold != baseline.holdThreshold { s.holdThreshold = holdThreshold }
+        if holdThreshold2 != baseline.holdThreshold2 { s.holdThreshold2 = holdThreshold2 }
+        if holdThreshold3 != baseline.holdThreshold3 { s.holdThreshold3 = holdThreshold3 }
+        if holdCancelGrace != baseline.holdCancelGrace { s.holdCancelGrace = holdCancelGrace }
+        if doubleTapWindow != baseline.doubleTapWindow { s.doubleTapWindow = doubleTapWindow }
+        if spacesModeWindow != baseline.spacesModeWindow { s.spacesModeWindow = spacesModeWindow }
+        if findCursorEnabled != baseline.findCursorEnabled { s.findCursorEnabled = findCursorEnabled }
+        if focusFollowsCursor != baseline.focusFollowsCursor { s.focusFollowsCursor = focusFollowsCursor }
+        if circularEnabled != baseline.circularEnabled { s.circularScroll.enabled = circularEnabled }
+        if circularMinRadius != baseline.circularMinRadius { s.circularScroll.minRadius = circularMinRadius }
+        if circularStartThreshold != baseline.circularStartThreshold { s.circularScroll.startThreshold = circularStartThreshold }
+        if circularPixelsPerRadian != baseline.circularPixelsPerRadian { s.circularScroll.pixelsPerRadian = circularPixelsPerRadian }
+        if circularScrollEase != baseline.circularScrollEase { s.circularScroll.scrollEase = circularScrollEase }
+        if circularInvert != baseline.circularInvert { s.circularScroll.invert = circularInvert }
+        if circularAccelMin != baseline.circularAccelMin { s.circularScroll.accelMin = circularAccelMin }
+        if circularAccelMax != baseline.circularAccelMax { s.circularScroll.accelMax = circularAccelMax }
+        if circularAccelLowSpeed != baseline.circularAccelLowSpeed { s.circularScroll.accelLowSpeed = circularAccelLowSpeed }
+        if circularAccelHighSpeed != baseline.circularAccelHighSpeed { s.circularScroll.accelHighSpeed = circularAccelHighSpeed }
+        if circularAccelCurve != baseline.circularAccelCurve { s.circularScroll.accelCurve = circularAccelCurve }
+
+        // Reconcile coupled monotonic thresholds after field-level merging so concurrent local
+        // and external edits can never produce inverted or equal thresholds.
+        let holdChanged = holdThreshold != baseline.holdThreshold
+            || holdThreshold2 != baseline.holdThreshold2
+            || holdThreshold3 != baseline.holdThreshold3
+        if holdChanged {
+            if holdThreshold2 != baseline.holdThreshold2 && holdThreshold == baseline.holdThreshold {
+                if s.holdThreshold > s.holdThreshold2 - 0.1 {
+                    s.holdThreshold = max(0.1, s.holdThreshold2 - 0.1)
+                }
+            }
+            if holdThreshold3 != baseline.holdThreshold3 && holdThreshold2 == baseline.holdThreshold2 {
+                if s.holdThreshold2 > s.holdThreshold3 - 0.1 {
+                    s.holdThreshold2 = max(0.2, s.holdThreshold3 - 0.1)
+                }
+                if s.holdThreshold > s.holdThreshold2 - 0.1 {
+                    s.holdThreshold = max(0.1, s.holdThreshold2 - 0.1)
+                }
+            }
+            if s.holdThreshold2 < s.holdThreshold + 0.1 {
+                s.holdThreshold2 = s.holdThreshold + 0.1
+            }
+            if s.holdThreshold3 < s.holdThreshold2 + 0.1 {
+                s.holdThreshold3 = s.holdThreshold2 + 0.1
+            }
+        }
+
+        let ptrAccelChanged = accelLowSpeed != baseline.accelLowSpeed
+            || accelHighSpeed != baseline.accelHighSpeed
+        if ptrAccelChanged {
+            if accelHighSpeed != baseline.accelHighSpeed && accelLowSpeed == baseline.accelLowSpeed {
+                if s.accelLowSpeed > s.accelHighSpeed - 0.004 {
+                    s.accelLowSpeed = max(0.002, s.accelHighSpeed - 0.004)
+                }
+            }
+            if s.accelHighSpeed < s.accelLowSpeed + 0.004 {
+                s.accelHighSpeed = s.accelLowSpeed + 0.004
+            }
+        }
+
+        let scrollAccelChanged = circularAccelLowSpeed != baseline.circularAccelLowSpeed
+            || circularAccelHighSpeed != baseline.circularAccelHighSpeed
+        if scrollAccelChanged {
+            if circularAccelHighSpeed != baseline.circularAccelHighSpeed
+                && circularAccelLowSpeed == baseline.circularAccelLowSpeed {
+                if s.circularScroll.accelLowSpeed > s.circularScroll.accelHighSpeed - 0.005 {
+                    s.circularScroll.accelLowSpeed = max(0.002, s.circularScroll.accelHighSpeed - 0.005)
+                }
+            }
+            if s.circularScroll.accelHighSpeed < s.circularScroll.accelLowSpeed + 0.005 {
+                s.circularScroll.accelHighSpeed = s.circularScroll.accelLowSpeed + 0.005
+            }
+        }
+    }
+
+    mutating func resetButtons() {
+        let d = TuneSettings.default
+        holdThreshold = d.holdThreshold
+        holdThreshold2 = d.holdThreshold2
+        holdThreshold3 = d.holdThreshold3
+        holdCancelGrace = d.holdCancelGrace
+        doubleTapWindow = d.doubleTapWindow
+        spacesModeWindow = d.spacesModeWindow
+    }
 }
