@@ -94,19 +94,23 @@ class RemoteDetector {
         // kIOReturnNotPermitted (0xE00002E2) WITHOUT surfacing a prompt — especially when launched
         // as a signed .app — so ask first: this triggers the macOS prompt when the state is
         // undetermined, and tells us clearly when it's denied.
+        var inputMonitoringGranted = true
         if #available(macOS 10.15, *) {
-            let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-            rmDebug("🔐 Input Monitoring access: " + (granted
+            inputMonitoringGranted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            rmDebug("🔐 Input Monitoring access: " + (inputMonitoringGranted
                 ? "granted"
                 : "NOT granted — enable RemoteFlow in System Settings → Privacy & Security → Input Monitoring, then relaunch"))
         }
 
         let openResult = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard openResult == kIOReturnSuccess else {
-            rmDebug(String(format: "⚠️ IOHIDManagerOpen failed (IOReturn=0x%X) — likely Input Monitoring not granted", openResult))
+        if openResult == kIOReturnNotPermitted || !inputMonitoringGranted {
+            rmDebug(String(format: "⚠️ IOHIDManagerOpen failed (IOReturn=0x%X) - Input Monitoring not granted", openResult))
             return
+        } else if openResult != kIOReturnSuccess {
+            rmDebug(String(format: "⚠️ IOHIDManagerOpen returned partial error (IOReturn=0x%X) - continuing", openResult))
+        } else {
+            rmDebug("🛰 IOHIDManagerOpen success")
         }
-        rmDebug("🛰 IOHIDManagerOpen success")
 
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
 
@@ -198,7 +202,7 @@ class RemoteDetector {
             // Only log once per physical device (vendor+product combination)
             if shouldLog {
                 let productName = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "Unknown"
-                print("✅ Siri Remote connected: \(productName) (Vendor: 0x\(String(vendorID, radix: 16, uppercase: true)), Product: 0x\(String(productID, radix: 16, uppercase: true)))")
+                print("🔍 Siri Remote detected: \(productName) (Vendor: 0x\(String(vendorID, radix: 16, uppercase: true)), Product: 0x\(String(productID, radix: 16, uppercase: true)))")
             }
             
             // Always pass the device to the callback - RemoteInputHandler needs all HID interfaces
